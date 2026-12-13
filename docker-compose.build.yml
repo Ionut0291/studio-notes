@@ -1,0 +1,17 @@
+# Build the image from these local files instead of downloading it:
+#   docker compose -f docker-compose.build.yml up -d --build
+services:
+  studio-notes:
+    build: .
+    image: studio-notes:latest
+    container_name: studio-notes
+    restart: unless-stopped
+    ports:
+      - "3005:3000"
+    volumes:
+      - ./studio-notes-data:/data
+    environment:
+      - TZ=Europe/London
+      - PUID=99
+      - PGID=100
+      - ALLOW_REGISTRATION=true

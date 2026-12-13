@@ -1,0 +1,5 @@
+data/
+studio-notes-data/
+node_modules/
+.DS_Store
+Thumbs.db

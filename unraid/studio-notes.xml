@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>studio-notes</Name>
+  <Repository>ghcr.io/ionut0291/studio-notes:latest</Repository>
+  <Registry>https://github.com/ionut0291/studio-notes/pkgs/container/studio-notes</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support/>
+  <Project>https://github.com/ionut0291/studio-notes</Project>
+  <Overview>Studio Notes — self-hosted notes, scripts, content calendar and video pipeline for YouTubers and their teams. Notion-style editor with link previews, colour-coded folders/categories/tags, priorities, teleprompter and an installable web app.</Overview>
+  <Category>Productivity: Tools:</Category>
+  <WebUI>http://[IP]:[PORT:3000]/</WebUI>
+  <TemplateURL/>
+  <Icon>https://raw.githubusercontent.com/ionut0291/studio-notes/main/public/icons/icon-512.png</Icon>
+  <ExtraParams>--restart=unless-stopped</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DonateText/>
+  <DonateLink/>
+  <Config Name="Web UI port" Target="3000" Default="3000" Mode="tcp" Description="Port to open the app on" Type="Port" Display="always" Required="true" Mask="false">3000</Config>
+  <Config Name="App data" Target="/data" Default="/mnt/user/appdata/studio-notes" Mode="rw" Description="Database and uploaded images. Back this folder up." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/studio-notes</Config>
+  <Config Name="Allow sign-ups" Target="ALLOW_REGISTRATION" Default="true" Mode="" Description="true = anyone who can reach the server can create an account. Set to false once your team has joined — invite links keep working." Type="Variable" Display="always" Required="false" Mask="false">true</Config>
+  <Config Name="Preview LAN links" Target="ALLOW_PRIVATE_PREVIEWS" Default="false" Mode="" Description="true = allow link previews for private/LAN addresses (e.g. http://192.168.1.10)." Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
+  <Config Name="Upload limit (MB)" Target="UPLOAD_LIMIT_MB" Default="25" Mode="" Description="Max size of an uploaded image or file." Type="Variable" Display="advanced" Required="false" Mask="false">25</Config>
+  <Config Name="App name" Target="APP_NAME" Default="Studio Notes" Mode="" Description="Name shown on the sign-in screen and browser tab." Type="Variable" Display="advanced" Required="false" Mask="false">Studio Notes</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User ID files are written as (99 = nobody)." Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group ID files are written as (100 = users)." Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+  <Config Name="Timezone" Target="TZ" Default="Europe/London" Mode="" Description="Container timezone." Type="Variable" Display="advanced" Required="false" Mask="false">Europe/London</Config>
+</Container>

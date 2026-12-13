@@ -1,0 +1,9 @@
+data
+node_modules
+.git
+*.md
+unraid
+docker-compose.yml
+docs
+.github
+LICENSE

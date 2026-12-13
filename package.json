@@ -1,0 +1,12 @@
+{
+  "name": "studio-notes",
+  "version": "1.0.0",
+  "description": "Self-hosted notes, scripts and video pipeline for YouTubers and their teams.",
+  "main": "server/index.js",
+  "private": true,
+  "license": "MIT",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server/index.js"
+  }
+}

@@ -1,0 +1,227 @@
+<p align="center">
+  <img src="public/icons/icon-512.png" width="96" height="96" alt="Studio Notes icon">
+</p>
+
+<h1 align="center">Studio Notes</h1>
+
+<p align="center">
+  <b>Notes, scripts and a video pipeline for YouTubers and their teams.</b><br>
+  A self-hosted, Notion-style workspace that runs as one small Docker container.
+</p>
+
+<p align="center">
+  <a href="https://github.com/ionut0291/studio-notes/pkgs/container/studio-notes"><img src="https://img.shields.io/badge/docker-ghcr.io%2Fionut0291%2Fstudio--notes-2496ED?logo=docker&logoColor=white" alt="Docker image"></a>
+  <a href="https://github.com/ionut0291/studio-notes/actions"><img src="https://img.shields.io/github/actions/workflow/status/ionut0291/studio-notes/docker.yml?label=build" alt="Build status"></a>
+  <img src="https://img.shields.io/badge/platforms-amd64%20%7C%20arm64-555" alt="Platforms">
+  <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/home.png" alt="Studio Notes home dashboard" width="900">
+</p>
+
+## Why Studio Notes?
+
+Most note apps aren't built for making videos. Studio Notes keeps every idea, script, sponsor deal and upload checklist in one place, and moves each video from **idea to published** on a pipeline board and a content calendar. It runs on your own server, so your data stays with you, and your editor, manager or co-host can work in it with you in real time.
+
+- 📝 **Notion-style editor**: `/` commands, checklists, callouts, images, and link previews with the page's image, title and description
+- 🎬 **Video pipeline**: Idea → Research → Scripting → Filming → Editing → Scheduled → Published
+- 🗓️ **Content calendar**: drag videos to schedule them
+- 🔥 **Priorities**: Urgent ideas surface on the dashboard straight away
+- 🎨 **Colour-coded** folders, categories and tags
+- 🎙️ **Teleprompter** with word count and an estimate of speaking time
+- 👥 **Teams** with invite links, roles, comments, assignees and live sync
+- 📱 **Installable app** for desktop and mobile, with dark mode
+
+## Screenshots
+
+| Writing a script | Video pipeline |
+|---|---|
+| <img src="docs/screenshots/note.png" alt="Note editor with a link preview card"> | <img src="docs/screenshots/board.png" alt="Video pipeline board"> |
+| **Content calendar** | **Dark mode** |
+| <img src="docs/screenshots/calendar.png" alt="Content calendar"> | <img src="docs/screenshots/dark.png" alt="All notes in dark mode"> |
+
+<p align="center">
+  <img src="docs/screenshots/mobile.png" alt="Studio Notes on mobile" width="900">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/prompter.png" alt="Built-in teleprompter" width="900"><br>
+  <sub>The built-in teleprompter, with mirror mode for beam-splitter rigs</sub>
+</p>
+
+## Quick start
+
+```yaml
+services:
+  studio-notes:
+    image: ghcr.io/ionut0291/studio-notes:latest
+    container_name: studio-notes
+    restart: unless-stopped
+    ports:
+      - "3005:3000"
+    volumes:
+      - ./studio-notes-data:/data
+```
+
+Run `docker compose up -d` and open `http://your-server:3005`. The first account you create becomes the admin.
+
+---
+
+## Features in detail
+
+**Writing (Notion-style editor)**
+- Block editor with headings, bullet and numbered lists, to-do checklists, quotes, coloured callouts, code, dividers and images
+- Type `/` for the block menu. Markdown shortcuts also work: `#`, `##`, `-`, `1.`, `[]`, `>`, ```` ``` ````, `---`
+- **Link previews**: paste a link on an empty line and it becomes a card with the page's image, title, description and site icon. YouTube links turn into embedded videos you can play right in the note. Hovering an inline link shows a preview popup
+- Formatting toolbar (bold, italic, underline, strike, code, highlight, link). You can drag blocks to reorder them, indent with Tab, and paste or drag in images to upload them
+
+**Organising**
+- **Folders** (nested), **categories** and **tags**, each with its own colour and emoji, so topics are easy to tell apart. Notes pick up the colour of their category or folder, and you can also give a single note its own colour
+- **Priority**: Urgent 🔥 / High / Medium / Low. Urgent and High notes show up in **Needs attention** and on the Home dashboard
+- Pin, archive, trash (with a 30-day restore window) and full-text search (Ctrl/⌘ K)
+- To file a note, drag its card onto a folder, category or tag in the sidebar
+
+**Made for YouTubers**
+- **Video pipeline** board: Idea → Research → Scripting → Filming → Editing → Scheduled → Published
+- **Content calendar**: plan publish dates and due dates, drag videos to reschedule them, and keep an "Unscheduled" tray
+- **Quick idea capture** on the Home screen
+- **Teleprompter**: full-screen auto-scroll with speed, text size and mirror mode (Space plays or pauses)
+- Word count and an estimate of how long the script takes to read aloud
+- Templates: Video idea, Full script, Short, Sponsorship deal, Upload checklist, Collab outreach, Performance review
+- Format (Long-form, Short, Live, Podcast, …), assignee and publish/due dates on every note
+- Export notes to Markdown
+
+**Teams**
+- Accounts, a personal workspace for everyone, and **team workspaces** you join with an invite link
+- Roles: Owner, Editor and Viewer. Viewers can still comment
+- **Live updates**: teammates' changes appear without refreshing, and edit conflicts are detected
+- Comments on notes, assignees, and moving notes between workspaces
+- Server admin panel for listing users, resetting passwords and removing accounts
+
+**Apps**
+- Works on desktop and mobile, with a mobile layout that has a bottom tab bar, a formatting bar above the keyboard and bottom-sheet menus
+- **Installable web app (PWA)** with light and dark themes
+
+---
+
+## Install (any NAS or server with Docker)
+
+The image is built automatically by GitHub and published at `ghcr.io/ionut0291/studio-notes`. It runs on Intel/AMD (amd64) and ARM (arm64) machines.
+
+### Docker Compose (Unraid Compose Manager, Synology Container Manager, Portainer, TrueNAS, OMV…)
+
+Create a new stack/project and paste this in (or use `docker-compose.yml` from this repo):
+
+```yaml
+services:
+  studio-notes:
+    image: ghcr.io/ionut0291/studio-notes:latest
+    container_name: studio-notes
+    restart: unless-stopped
+    ports:
+      - "3005:3000"
+    volumes:
+      - ./studio-notes-data:/data
+    environment:
+      - PUID=99
+      - PGID=100
+      - ALLOW_REGISTRATION=true
+```
+
+Then open `http://NAS-IP:3005`. **The first account you create becomes the admin.**
+
+### Unraid Docker tab (template)
+
+```sh
+mkdir -p /boot/config/plugins/dockerMan/templates-user
+wget -O /boot/config/plugins/dockerMan/templates-user/my-studio-notes.xml \
+  https://raw.githubusercontent.com/ionut0291/studio-notes/main/unraid/studio-notes.xml
+```
+
+Then go to **Docker → Add Container** and pick **studio-notes** from the Template dropdown.
+
+### Plain Docker
+
+```sh
+docker run -d --name studio-notes -p 3005:3000 -v /path/to/data:/data --restart unless-stopped ghcr.io/ionut0291/studio-notes:latest
+```
+
+### Build it yourself instead
+
+```sh
+git clone https://github.com/ionut0291/studio-notes.git
+cd studio-notes
+docker compose -f docker-compose.build.yml up -d --build
+```
+
+### Updating
+
+Pull the new image and recreate the container: `docker compose pull && docker compose up -d`. On Unraid's Docker tab, use **Check for Updates** → **Apply Update**. Your data in `/data` is kept.
+
+---
+
+## Install it as an app (phone and computer)
+
+Browsers only let you install a web app over **HTTPS** (or on `localhost`). On your LAN at `http://192.168.x.x:3000` everything else works, but the Install button won't appear. To get HTTPS, use one of these:
+
+- **Nginx Proxy Manager** or **SWAG** (both in Community Applications): point a domain or subdomain at `http://UNRAID-IP:3000` and turn on SSL
+- **Cloudflare Tunnel**: you get a public HTTPS address without opening any ports
+- **Tailscale** (Unraid has a plugin): `tailscale serve` gives you a private HTTPS address on all your devices
+
+Once it's on HTTPS:
+- **Desktop Chrome or Edge**: click the install icon in the address bar
+- **iPhone/iPad**: open it in Safari, tap Share, then **Add to Home Screen**
+- **Android**: in Chrome, tap ⋮ then **Install app**
+
+> If you use a reverse proxy, leave response buffering **off** for live updates (Server-Sent Events). NPM and SWAG work as-is. With plain nginx, add `proxy_buffering off;`.
+
+---
+
+## Inviting your team
+
+1. Click the workspace name (top left), choose **Create team workspace**, and give it a name.
+2. Go to **Settings → Members** and **Copy** the invite link, then send it to your editor, manager or co-host.
+3. They open the link, create an account, and join as an **Editor**. You can change their role there too.
+
+Once everyone has joined, set `ALLOW_REGISTRATION=false`. Invite links keep working after that, but strangers can't sign up.
+
+## Settings (environment variables)
+
+| Variable | Default | What it does |
+|---|---|---|
+| `PORT` | `3000` | Port inside the container |
+| `ALLOW_REGISTRATION` | `true` | Open sign-ups. The first account always works, and invite links always work |
+| `ALLOW_PRIVATE_PREVIEWS` | `false` | Allow link previews of LAN/private addresses |
+| `UPLOAD_LIMIT_MB` | `25` | Maximum upload size |
+| `SESSION_DAYS` | `30` | How long people stay signed in |
+| `APP_NAME` | `Studio Notes` | Name on the sign-in page |
+| `PUID` / `PGID` | `99` / `100` | Owner of the files in `/data` (Unraid nobody:users) |
+| `TZ` | (none) | Timezone |
+
+## Backups and updates
+
+- **Everything lives in `/data`** (`/mnt/user/appdata/studio-notes`): the SQLite database `studio-notes.db` and the `uploads/` folder. You can back it up with the *Appdata Backup* plugin, or by copying the folder while the container is stopped.
+- **Updating:** see *Updating* above.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl/⌘ K` | Search and jump |
+| `Alt N` | New note |
+| `/` | Block menu (in a note) |
+| `Ctrl/⌘ B / I / U` | Bold / italic / underline |
+| `Ctrl/⌘ E` | Inline code |
+| `Ctrl/⌘ Shift H` | Highlight |
+| `Ctrl/⌘ K` (with text selected) | Add a link |
+| `Tab` / `Shift Tab` | Indent / outdent |
+| `Ctrl/⌘ Enter` | Tick a to-do |
+| `Space`, `↑` / `↓`, `Esc` | Teleprompter: play/pause, speed, close |
+
+## Tech notes
+
+- Node.js 22 built-ins only (`node:http`, `node:sqlite`, `fetch`). No `npm install` step
+- Passwords are hashed with scrypt. Sessions use HttpOnly, SameSite cookies. Mutating requests require a custom header (CSRF protection)
+- Uploads are served only to members of their workspace. Link previews block private-network addresses by default (SSRF protection)
+- Run locally without Docker: `npm start` (data goes to `./data`)

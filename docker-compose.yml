@@ -1,0 +1,19 @@
+# Studio Notes — install on any NAS or server with Docker Compose.
+# docker compose up -d   then open http://your-server:3005
+services:
+  studio-notes:
+    image: ghcr.io/ionut0291/studio-notes:latest
+    container_name: studio-notes
+    restart: unless-stopped
+    ports:
+      - "3005:3000"            # left side = the port you open in the browser
+    volumes:
+      - ./studio-notes-data:/data   # database + uploads. On Unraid use /mnt/user/appdata/studio-notes
+    environment:
+      - TZ=Europe/London
+      - PUID=99                # Unraid: 99 (nobody). Synology: 1026, most other Linux: 1000
+      - PGID=100               # Unraid/Synology: 100 (users). Most other Linux: 1000
+      - ALLOW_REGISTRATION=true   # set to false after your team has signed up (invite links still work)
+      # - ALLOW_PRIVATE_PREVIEWS=false  # true = allow link previews for LAN addresses
+      # - UPLOAD_LIMIT_MB=25
+      # - APP_NAME=Studio Notes
