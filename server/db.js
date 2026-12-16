@@ -126,6 +126,29 @@ const MIGRATIONS = [
     created_at INTEGER NOT NULL
   );
   `,
+  // 2: Claude / MCP connector sign-in (OAuth). Only adds tables; existing data is untouched.
+  `
+  CREATE TABLE oauth_clients (
+    client_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    redirect_uris TEXT NOT NULL,
+    secret_hash TEXT,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE oauth_tokens (
+    id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    client_name TEXT NOT NULL DEFAULT '',
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    access_hash TEXT NOT NULL UNIQUE,
+    access_expires INTEGER NOT NULL,
+    refresh_hash TEXT NOT NULL UNIQUE,
+    refresh_expires INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER
+  );
+  CREATE INDEX oauth_tokens_user ON oauth_tokens(user_id);
+  `,
 ];
 
 db.exec('CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL)');

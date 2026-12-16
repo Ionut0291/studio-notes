@@ -17,3 +17,4 @@ services:
       # - ALLOW_PRIVATE_PREVIEWS=false  # true = allow link previews for LAN addresses
       # - UPLOAD_LIMIT_MB=25
       # - APP_NAME=Studio Notes
+      # - PUBLIC_URL=https://notes.example.com   # only if the Claude connector shows the wrong address

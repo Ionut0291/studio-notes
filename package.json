@@ -1,6 +1,6 @@
 {
   "name": "studio-notes",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Self-hosted notes, scripts and video pipeline for YouTubers and their teams.",
   "main": "server/index.js",
   "private": true,

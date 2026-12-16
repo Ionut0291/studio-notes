@@ -186,6 +186,22 @@ Once it's on HTTPS:
 
 Once everyone has joined, set `ALLOW_REGISTRATION=false`. Invite links keep working after that, but strangers can't sign up.
 
+## Use it from Claude (MCP connector)
+
+Studio Notes has a built-in [MCP](https://modelcontextprotocol.io) connector, so Claude can read your notes and write ideas and scripts straight into your workspace from any chat, including the Claude phone app. Your computer doesn't need to be on: Claude talks to your server directly.
+
+**What Claude can do:** list and search notes, read a note, create notes, edit them (find-and-replace, append, or rewrite), set category, status, priority, dates and tags, comment, and move notes to the bin or restore them. **It cannot permanently delete anything.** When it rewrites a whole note, a backup copy of the old version goes to the bin for 30 days.
+
+**Requirements:** Studio Notes must be reachable from the internet over **HTTPS**, for example through a Cloudflare Tunnel.
+
+1. In Claude, open **Settings → Connectors → Add custom connector**.
+2. Name it `Studio Notes` and enter `https://YOUR-DOMAIN/mcp` as the URL. You can copy the address from **Settings → Connected apps** in Studio Notes.
+3. Click **Connect**. A Studio Notes page opens: sign in and click **Allow**.
+
+You can see and disconnect Claude any time in **Settings → Connected apps**. Claude never sees your password: it gets its own key, which expires after an hour and renews itself. Disconnecting stops it straight away.
+
+**Cloudflare tips:** don't put a Cloudflare Access login in front of `/mcp`, `/oauth/*` or `/.well-known/*`, because Claude's servers can't get through it. If you use *Bot Fight Mode* or strict WAF rules, add a rule that skips them for those three paths.
+
 ## Settings (environment variables)
 
 | Variable | Default | What it does |
@@ -196,6 +212,8 @@ Once everyone has joined, set `ALLOW_REGISTRATION=false`. Invite links keep work
 | `UPLOAD_LIMIT_MB` | `25` | Maximum upload size |
 | `SESSION_DAYS` | `30` | How long people stay signed in |
 | `APP_NAME` | `Studio Notes` | Name on the sign-in page |
+| `PUBLIC_URL` | (auto) | Your public address, e.g. `https://notes.example.com`. Only needed if the Claude connector shows the wrong address; normally it is detected from your reverse proxy |
+| `OAUTH_REDIRECT_HOSTS` | `claude.ai,claude.com` | Sites allowed to receive sign-in codes for connectors |
 | `PUID` / `PGID` | `99` / `100` | Owner of the files in `/data` (Unraid nobody:users) |
 | `TZ` | (none) | Timezone |
 

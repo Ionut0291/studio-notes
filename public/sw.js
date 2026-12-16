@@ -1,6 +1,6 @@
 // Service worker: caches the app shell so the installed app opens instantly and offline.
 // API calls always go to the network (your notes live on your server).
-const VERSION = 'studio-notes-v1';
+const VERSION = 'studio-notes-v2';
 const SHELL = ['/', '/css/app.css', '/js/app.js', '/js/ui.js', '/js/api.js', '/js/editor.js', '/js/templates.js',
   '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png', '/icons/icon-512.png'];
 
@@ -13,7 +13,7 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
-  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/uploads/')) return;
+  if (/^\/(api|uploads|oauth|mcp|\.well-known)(\/|$)/.test(url.pathname)) return;
   // Navigations: network first, fall back to cached shell.
   if (e.request.mode === 'navigate') {
     e.respondWith(fetch(e.request).catch(() => caches.match('/')));
