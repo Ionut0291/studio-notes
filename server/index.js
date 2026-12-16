@@ -296,6 +296,7 @@ route('POST', '/api/admin/users/:uid/password', ({ user, params, body }) => {
   if (String(body.password || '').length < 8) bad('Password must be at least 8 characters');
   q.run('UPDATE users SET password_hash = ? WHERE id = ?', hashPassword(String(body.password)), params.uid);
   q.run('DELETE FROM sessions WHERE user_id = ?', params.uid);
+  q.run('DELETE FROM oauth_tokens WHERE user_id = ?', params.uid);
   return { ok: true };
 });
 route('PATCH', '/api/admin/users/:uid', ({ user, params, body }) => {
@@ -644,6 +645,29 @@ route('GET', '/api/events', ({ req, res, user, url }) => {
   return { stream: true };
 });
 
+// --- connected apps (Claude and other MCP clients) ---
+route('GET', '/api/connections', ({ user }) => q.all(
+  'SELECT id, client_name, created_at, last_used_at FROM oauth_tokens WHERE user_id = ? ORDER BY created_at DESC', user.id));
+route('DELETE', '/api/connections/:cid', ({ user, params }) => {
+  q.run('DELETE FROM oauth_tokens WHERE id = ? AND user_id = ?', params.cid, user.id);
+  return { ok: true };
+});
+
+// Runs an API route in-process for a signed-in user (used by the MCP connector), so it
+// gets exactly the same checks, permissions and live updates as the app itself.
+async function callRoute(method, pathWithQuery, user, body = {}) {
+  const url = new URL(pathWithQuery, 'http://local');
+  const r = routes.find((x) => x.method === method && x.re.test(url.pathname));
+  if (!r) notFound('Unknown endpoint');
+  const m = url.pathname.match(r.re);
+  const params = Object.fromEntries(r.keys.map((k, i) => [k, decodeURIComponent(m[i + 1])]));
+  const out = await r.handler({ req: { headers: {}, socket: {} }, res: null, user, params, body, url });
+  return out && out.data !== undefined && (out.headers || out.status) ? out.data : out;
+}
+
+const oauth = require('./oauth')({ q, verifyPassword, currentUser, rateLimit, clientIp, HttpError, APP_NAME, parseCookies });
+const mcp = require('./mcp')({ callRoute, listWorkspaces, oauth, APP_NAME, VERSION: require('../package.json').version });
+
 // ---------- static files ----------
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
@@ -685,6 +709,8 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://local');
   const p = decodeURIComponent(url.pathname);
   try {
+    if (p === '/mcp' || p === '/mcp/') return await mcp.handle(req, res);
+    if ((p.startsWith('/oauth/') || p.startsWith('/.well-known/')) && await oauth.handle(req, res, url)) return;
     if (p.startsWith('/api/')) {
       const user = currentUser(req);
       const r = routes.find((x) => x.method === req.method && x.re.test(p));
@@ -722,6 +748,7 @@ const server = http.createServer(async (req, res) => {
 // Housekeeping: expired sessions and trash older than 30 days.
 function cleanup() {
   q.run('DELETE FROM sessions WHERE expires_at < ?', now());
+  q.run('DELETE FROM oauth_tokens WHERE refresh_expires < ?', now());
   q.run('DELETE FROM notes WHERE trashed_at IS NOT NULL AND trashed_at < ?', now() - 30 * 864e5);
   q.run('DELETE FROM link_previews WHERE fetched_at < ?', now() - 30 * 864e5);
 }

@@ -1021,7 +1021,7 @@ document.addEventListener('keydown', (e) => {
 function openSettings(tab = 'profile') {
   closeDrawer();
   const isOwner = S.ws.workspace.role === 'owner';
-  const tabs = [['profile', 'Profile', 'user'], ['appearance', 'Appearance', 'sun'], ['workspace', 'Workspace', 'settings'], ['members', 'Members', 'users'], ['organize', 'Categories & tags', 'tag'], ['app', 'Install app', 'install'], S.user.isAdmin ? ['admin', 'Server admin', 'alert'] : null].filter(Boolean);
+  const tabs = [['profile', 'Profile', 'user'], ['appearance', 'Appearance', 'sun'], ['workspace', 'Workspace', 'settings'], ['members', 'Members', 'users'], ['organize', 'Categories & tags', 'tag'], ['connections', 'Connected apps', 'link'], ['app', 'Install app', 'install'], S.user.isAdmin ? ['admin', 'Server admin', 'alert'] : null].filter(Boolean);
   const body = h('div', { class: 'settings-body' });
   const nav = h('nav', { class: 'settings-nav' });
   const show = (t) => { tab = t; nav.replaceChildren(...tabs.map(([k, l, ic]) => h('button', { class: k === t ? 'on' : '', onclick: () => show(k) }, icon(ic, 16), l))); body.replaceChildren(); panes[t](body); };
@@ -1090,6 +1090,22 @@ function openSettings(tab = 'profile') {
           h('input', { class: 'input input-sm', value: t.name, disabled: !canEdit(), onchange: async (e) => { await patch(`/${kind}/${t.id}`, { name: e.target.value }); t.name = e.target.value; renderSidebar(); } }),
           canEdit() ? h('button', { class: 'icon-btn', 'aria-label': 'Delete', onclick: async () => { if (await confirmDialog(`Delete “${t.name}”? Notes are kept.`)) { await del(`/${kind}/${t.id}`); await loadWorkspace(); renderSidebar(); show('organize'); } } }, icon('trash', 15)) : null)));
       el.append(list('categories', 'Categories'), list('tags', 'Tags'), h('p', { class: 'muted small' }, 'Folders are managed from the sidebar — hover a folder and click ⋯ to rename, recolour, add subfolders or delete.'));
+    },
+    async connections(el) {
+      const mcpUrl = `${location.origin}/mcp`;
+      const field = h('input', { class: 'input', value: mcpUrl, readOnly: true, onclick: (e) => e.target.select() });
+      el.append(h('h3', null, 'Connect Claude'),
+        h('p', { class: 'muted small' }, 'Let Claude read and write your notes from any chat, including on your phone. In Claude, open Settings → Connectors → Add custom connector, and paste this address:'),
+        h('div', { class: 'inline' }, field, h('button', { class: 'btn btn-sm', onclick: async () => { try { await navigator.clipboard.writeText(mcpUrl); toast('Copied'); } catch { field.select(); toast('Press Ctrl/Cmd+C to copy'); } } }, 'Copy')),
+        h('p', { class: 'muted small' }, 'Claude then asks you to sign in here and press Allow. It can read, create and edit notes, comment and move notes to the bin. It cannot permanently delete anything.'),
+        !window.isSecureContext ? h('div', { class: 'banner warn' }, icon('alert', 16), h('span', null, 'Claude can only connect over HTTPS. Open Studio Notes through your public HTTPS address (for example a Cloudflare Tunnel) and copy the address from there.')) : null,
+        h('h3', null, 'Connected apps'));
+      const list = await get('/connections');
+      el.append(list.length
+        ? h('div', { class: 'member-list' }, list.map((c) => h('div', { class: 'member' },
+          h('div', { class: 'member-info' }, h('b', null, c.client_name || 'Claude'), h('small', { class: 'muted' }, `Connected ${relTime(c.created_at)} · last used ${c.last_used_at ? relTime(c.last_used_at) : 'never'}`)),
+          h('button', { class: 'btn btn-sm btn-danger', onclick: async () => { if (await confirmDialog(`Disconnect ${c.client_name || 'Claude'}? It loses access until you connect it again.`, { confirm: 'Disconnect' })) { await del(`/connections/${c.id}`); toast('Disconnected'); show('connections'); } } }, 'Disconnect'))))
+        : h('p', { class: 'muted small' }, 'Nothing is connected yet.'));
     },
     app(el) {
       const ios = /iPhone|iPad|iPod/.test(navigator.userAgent);
