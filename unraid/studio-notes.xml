@@ -25,6 +25,7 @@
   <Config Name="Preview LAN links" Target="ALLOW_PRIVATE_PREVIEWS" Default="false" Mode="" Description="true = allow link previews for private/LAN addresses (e.g. http://192.168.1.10)." Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
   <Config Name="Upload limit (MB)" Target="UPLOAD_LIMIT_MB" Default="25" Mode="" Description="Max size of an uploaded image or file." Type="Variable" Display="advanced" Required="false" Mask="false">25</Config>
   <Config Name="App name" Target="APP_NAME" Default="Studio Notes" Mode="" Description="Name shown on the sign-in screen and browser tab." Type="Variable" Display="advanced" Required="false" Mask="false">Studio Notes</Config>
+  <Config Name="Daily backups to keep" Target="BACKUP_KEEP" Default="14" Mode="" Description="A copy of the database and pictures is saved every day in the backups folder of App data." Type="Variable" Display="advanced" Required="false" Mask="false">14</Config>
   <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User ID files are written as (99 = nobody)." Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
   <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group ID files are written as (100 = users)." Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
   <Config Name="Timezone" Target="TZ" Default="Europe/London" Mode="" Description="Container timezone." Type="Variable" Display="advanced" Required="false" Mask="false">Europe/London</Config>

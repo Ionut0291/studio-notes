@@ -31,6 +31,8 @@ Most note apps aren't built for making videos. Studio Notes keeps every idea, sc
 - 🎨 **Colour-coded** folders, categories and tags
 - 🎙️ **Teleprompter** with word count and an estimate of speaking time
 - 👥 **Teams** with invite links, roles, comments, assignees and live sync
+- 📴 **Works offline**: read, write and add ideas without a connection, and it syncs when you're back
+- 🕘 **Version history** and **daily backups**, so nothing gets lost
 - 📱 **Installable app** for desktop and mobile, with dark mode
 
 ## Screenshots
@@ -95,11 +97,17 @@ Run `docker compose up -d` and open `http://your-server:3005`. The first account
 **Teams**
 - Accounts, a personal workspace for everyone, and **team workspaces** you join with an invite link
 - Roles: Owner, Editor and Viewer. Viewers can still comment
-- **Live updates**: teammates' changes appear without refreshing, and edit conflicts are detected
+- **Live updates**: teammates' changes appear without refreshing
+- **Nothing gets overwritten**: if two people change the same note at once, you can keep both, use theirs or use yours. The version you didn't pick is kept too
 - Comments on notes, assignees, and moving notes between workspaces
 - Server admin panel for listing users, resetting passwords and removing accounts
 
+**Safety**
+- **Version history**: open a note's ⋯ menu → **Version history** to read an older version or restore it. Up to 100 versions are kept per note
+- **Daily backups** of the database and pictures, plus an extra copy before each upgrade that changes the database
+
 **Apps**
+- **Offline mode** on every device (see below)
 - Works on desktop and mobile, with a mobile layout that has a bottom tab bar, a formatting bar above the keyboard and bottom-sheet menus
 - **Installable web app (PWA)** with light and dark themes
 
@@ -178,6 +186,24 @@ Once it's on HTTPS:
 
 ---
 
+## Working offline
+
+Once you've opened Studio Notes on a device while online, it keeps a copy of your notes there. Without a connection, or when your server is switched off, you can still:
+
+- open, read and search all your notes, and use the teleprompter
+- write and edit, add new notes and ideas, change stages, dates and priorities, comment, and move notes to the trash
+
+A small **Offline** label at the top shows how many changes are waiting. They're saved on the device first, so closing the app doesn't lose them, and they're sent when the server answers again.
+
+**Good to know**
+- **It needs HTTPS** (see above), because browsers only allow offline apps on secure addresses.
+- **On iPhone and iPad**, add it to the Home Screen and open it there once while online. Changes are sent when you open the app, because iOS doesn't let web apps sync in the background.
+- **These need a connection:** uploading pictures, new link previews, version history, settings, and creating or renaming folders, categories and tags.
+- **If someone else changed the same note** while you were offline and you have it open, you choose what to keep. Otherwise both versions are kept, yours as a separate note next to theirs.
+- **Notes are stored on the device** until you sign out, so sign out on devices you share or give away. Signing out removes them.
+
+---
+
 ## Inviting your team
 
 1. Click the workspace name (top left), choose **Create team workspace**, and give it a name.
@@ -214,12 +240,26 @@ You can see and disconnect Claude any time in **Settings → Connected apps**. C
 | `APP_NAME` | `Studio Notes` | Name on the sign-in page |
 | `PUBLIC_URL` | (auto) | Your public address, e.g. `https://notes.example.com`. Only needed if the Claude connector shows the wrong address; normally it is detected from your reverse proxy |
 | `OAUTH_REDIRECT_HOSTS` | `claude.ai,claude.com` | Sites allowed to receive sign-in codes for connectors |
+| `BACKUPS` | `true` | Save a daily backup |
+| `BACKUP_KEEP` | `14` | How many daily backups to keep |
+| `BACKUP_DIR` | `/data/backups` | Where to save them |
 | `PUID` / `PGID` | `99` / `100` | Owner of the files in `/data` (Unraid nobody:users) |
 | `TZ` | (none) | Timezone |
 
 ## Backups and updates
 
-- **Everything lives in `/data`** (`/mnt/user/appdata/studio-notes`): the SQLite database `studio-notes.db` and the `uploads/` folder. You can back it up with the *Appdata Backup* plugin, or by copying the folder while the container is stopped.
+- **Everything lives in `/data`** (`/mnt/user/appdata/studio-notes`): the SQLite database `studio-notes.db` and the `uploads/` folder.
+- **Daily backups** are saved in `/data/backups`: one checked copy of the database per day (the last 14 are kept) and a copy of every uploaded picture. Admins can see them, download them and press **Back up now** in **Settings → Server admin**.
+- **Keep a copy on another disk too.** By default the backups sit next to the original, so they won't help if that disk fails. Map another disk to `/backups` and set `BACKUP_DIR=/backups`, or use the *Appdata Backup* plugin.
+- **Before each upgrade that changes the database**, a copy of the old one is saved as `before-upgrade-….db`.
+
+**Restoring a backup**
+
+1. Stop the container.
+2. In the data folder, rename `studio-notes.db` to `studio-notes-old.db`, and delete `studio-notes.db-wal` and `studio-notes.db-shm` if they are there.
+3. Copy the backup you want from `backups/` into the data folder and name it `studio-notes.db`. If pictures are missing too, copy the contents of `backups/uploads/` into `uploads/`.
+4. Start the container.
+
 - **Updating:** see *Updating* above.
 
 ## Keyboard shortcuts
@@ -242,4 +282,6 @@ You can see and disconnect Claude any time in **Settings → Connected apps**. C
 - Node.js 22 built-ins only (`node:http`, `node:sqlite`, `fetch`). No `npm install` step
 - Passwords are hashed with scrypt. Sessions use HttpOnly, SameSite cookies. Mutating requests require a custom header (CSRF protection)
 - Uploads are served only to members of their workspace. Link previews block private-network addresses by default (SSRF protection)
+- Offline: each change is written to IndexedDB, then sent. Ids are made on the device, so sending something twice never creates it twice
+- Tests: `npm test` runs the server checks on a temporary data folder
 - Run locally without Docker: `npm start` (data goes to `./data`)

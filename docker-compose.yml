@@ -14,6 +14,8 @@ services:
       - PUID=99                # Unraid: 99 (nobody). Synology: 1026, most other Linux: 1000
       - PGID=100               # Unraid/Synology: 100 (users). Most other Linux: 1000
       - ALLOW_REGISTRATION=true   # set to false after your team has signed up (invite links still work)
+      # - BACKUP_KEEP=14         # how many daily backups to keep (saved in /data/backups)
+      # - BACKUP_DIR=/backups    # save them on another disk instead: also add a volume for /backups
       # - ALLOW_PRIVATE_PREVIEWS=false  # true = allow link previews for LAN addresses
       # - UPLOAD_LIMIT_MB=25
       # - APP_NAME=Studio Notes

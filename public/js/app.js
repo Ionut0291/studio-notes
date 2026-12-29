@@ -3,6 +3,7 @@ import { h, icon, menu, popover, closePopovers, modal, toast, confirmDialog, pro
 import { api, get, post, patch, del, ApiError } from './api.js';
 import { Editor, toMarkdown, toScript } from './editor.js';
 import { TEMPLATES } from './templates.js';
+import * as OFF from './offline.js';
 
 // ---------------- state ----------------
 const S = {
@@ -67,14 +68,20 @@ function parseRoute() {
 async function boot() {
   registerSW();
   addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); S.installEvt = e; renderSidebar(); });
+  wireOffline();
   addEventListener('auth-expired', () => { if (S.user) { S.user = null; S.es?.close(); showAuth(); } });
-  try { S.config = await get('/config'); } catch (e) { $app.replaceChildren(h('div', { class: 'center-screen' }, h('p', null, e.message), h('button', { class: 'btn', onclick: () => location.reload() }, 'Retry'))); return; }
+  try { S.config = await OFF.loadConfig(); } catch (e) {
+    // No connection: open with what is saved on this device.
+    const saved = OFF.isOffline(e) ? await OFF.startFromDevice().catch(() => null) : null;
+    if (saved?.config?.user && saved.me) { S.config = saved.config; await startSession(saved.me); return; }
+    $app.replaceChildren(h('div', { class: 'center-screen' }, h('p', null, e.message), h('button', { class: 'btn', onclick: () => location.reload() }, 'Retry'))); return; }
   if (!S.config.user) { showAuth(); return; }
   await startSession();
 }
 
-async function startSession() {
-  const me = await get('/auth/me');
+async function startSession(savedMe) {
+  let me = savedMe;
+  if (!me) { me = await get('/auth/me'); await OFF.start(me.user); OFF.saveSession(S.config, me); }
   S.user = me.user; S.workspaces = me.workspaces;
   const r = parseRoute();
   if (r.name === 'join') {
@@ -84,6 +91,60 @@ async function startSession() {
   const wsId = S.workspaces.some((w) => w.id === S.prefs.lastWs) ? S.prefs.lastWs : S.workspaces[0]?.id;
   buildShell();
   await switchWorkspace(wsId, { navigateHome: false });
+  OFF.sync(); keepDeviceCopy();
+}
+
+// ---------------- offline & sync ----------------
+const keepDeviceCopy = debounce(() => { if (S.user) OFF.download(S.workspaces); }, 2500);
+function wireOffline() {
+  OFF.on('status', renderSync);
+  OFF.on('reconnect', async () => {
+    if (!S.user) return;
+    await OFF.sync();
+    try {
+      const me = await get('/auth/me'); S.user = me.user; S.workspaces = me.workspaces; OFF.saveSession(S.config, me);
+      if (!S.workspaces.some((w) => w.id === S.wsId)) { await switchWorkspace(S.workspaces[0].id); return; }
+      await loadWorkspace(); connectEvents(); renderSidebar();
+      if (parseRoute().name !== 'note') renderView(); else S.onReconnect?.();
+      keepDeviceCopy();
+    } catch { /* offline again */ }
+  });
+  OFF.on('saved', ({ id, note, copy, by }) => {
+    if (copy) {
+      upsertNote(copy, { silent: true });
+      toast(`${by} also changed “${note.title || 'Untitled'}”. Both versions were kept.`, { action: { label: 'Open yours', run: () => navigate(`/n/${copy.id}`) }, timeout: 12000 });
+    }
+    if (S.ws && (byId(S.ws.notes, id) || note.workspace_id === S.wsId)) upsertNote(note, { silent: true });
+  });
+  OFF.on('gone', ({ id, rescued }) => {
+    removeNote(id); if (rescued) upsertNote(rescued, { silent: true });
+    toast(rescued ? 'That note was deleted by someone else. Your text was saved as a new note.' : 'That note was deleted by someone else.', rescued ? { action: { label: 'Open', run: () => navigate(`/n/${rescued.id}`) }, timeout: 12000 } : {});
+    if (parseRoute().id === id) navigate(rescued ? `/n/${rescued.id}` : '/notes');
+  });
+  OFF.on('problem', ({ message }) => toast(`One change could not be sent: ${message}`, { type: 'error', action: { label: 'Show', run: syncDialog }, timeout: 9000 }));
+}
+let $sync;
+function renderSync() {
+  if (!$sync) return;
+  const s = OFF.status(); const n = s.waiting; const changes = `${n} change${n === 1 ? '' : 's'}`;
+  let label = ''; let cls = '';
+  if (s.problems) { label = `${s.problems} change${s.problems === 1 ? ' needs' : 's need'} your attention`; cls = 'bad'; }
+  else if (!s.online) { label = n ? `Offline · ${changes} waiting` : 'Offline'; cls = 'off'; }
+  else if (n && !s.syncing && OFF.waiting().some((r) => r.clash)) { label = 'Waiting for your choice'; cls = 'off'; }
+  $sync.className = `sync-pill ${cls}`; $sync.hidden = !label;
+  $sync.replaceChildren(icon(s.online ? 'alert' : 'offline', 14), h('span', null, label));
+}
+function syncDialog() {
+  const s = OFF.status(); const list = OFF.waiting();
+  const m = modal({ title: s.online ? 'Changes waiting to be sent' : 'You are offline', body: h('div', { class: 'sync-dialog' },
+    h('p', { class: 'muted' }, s.persistent ? 'You can keep reading, writing and adding ideas. Everything is saved on this device and sent when Studio Notes can reach your server again.' : 'This browser does not allow saving on the device (private browsing?). Keep this page open until you are back online, or your changes will be lost.'),
+    list.length ? h('div', { class: 'member-list' }, list.map((r) => {
+      const n = byId(S.ws?.notes || [], r.id); const name = r.props.title ?? n?.title;
+      return h('div', { class: 'member' }, h('div', { class: 'member-info' }, h('b', null, name || 'Untitled'), h('small', { class: r.error ? 'danger-text' : 'muted' }, r.error || (r.create ? 'New note' : r.trash ? 'Moved to trash' : r.content ? 'Text changed' : 'Details changed'))),
+        r.error && r.content ? h('button', { class: 'btn btn-sm btn-ghost', onclick: () => download(`${(name || 'note').replace(/[^\w\- ]+/g, '').trim() || 'note'}.md`, toMarkdown(name, r.content)) }, 'Save a copy') : null,
+        r.error ? h('button', { class: 'btn btn-sm btn-ghost danger', onclick: async () => { if (!await confirmDialog('Discard this change? It has not been sent to the server.', { confirm: 'Discard' })) return; await OFF.discard(r.id); m.close(); await loadWorkspace(); render(); } }, 'Discard') : null);
+    })) : null,
+    h('div', { class: 'set-foot' }, h('button', { class: 'btn btn-primary', onclick: async () => { m.close(); for (const r of list) if (r.error) await OFF.retry(r.id); try { await OFF.loadConfig(); await OFF.sync(); } catch { toast('Still offline'); } } }, icon('refresh', 15), 'Try again now'))) });
 }
 
 async function switchWorkspace(wsId, { navigateHome = true } = {}) {
@@ -95,7 +156,7 @@ async function switchWorkspace(wsId, { navigateHome = true } = {}) {
   if (navigateHome) navigate('/'); else render();
 }
 async function loadWorkspace() {
-  S.ws = await get(`/workspaces/${S.wsId}/data`);
+  S.ws = await OFF.loadWorkspaceData(S.wsId);
   const w = S.workspaces.find((x) => x.id === S.wsId);
   if (w) Object.assign(w, { name: S.ws.workspace.name, icon: S.ws.workspace.icon, color: S.ws.workspace.color, role: S.ws.workspace.role });
   document.title = `${S.ws.workspace.name} · ${S.config.appName}`;
@@ -105,11 +166,20 @@ async function loadWorkspace() {
 const reloadMeta = debounce(async () => { await loadWorkspace(); renderSidebar(); if (parseRoute().name !== 'note') renderView(); else S.onMeta?.(); }, 250);
 function connectEvents() {
   S.es?.close();
+  if (!OFF.isOnline()) { S.es = null; return; } // started again when the connection returns
   S.es = new EventSource(`/api/events?ws=${S.wsId}`);
+  // After a break, catch up on whatever was missed.
+  let broken = false;
+  const es = S.es;
+  es.onerror = () => {
+    broken = true; OFF.check();
+    if (es.readyState === EventSource.CLOSED) setTimeout(() => { if (S.es === es && OFF.isOnline()) { connectEvents(); reloadMeta(); S.onReconnect?.(); } }, 5000);
+  };
+  S.es.onopen = () => { if (broken) { broken = false; reloadMeta(); S.onReconnect?.(); } };
   S.es.onmessage = (ev) => {
     let m; try { m = JSON.parse(ev.data); } catch { return; }
-    if (m.type === 'note') { upsertNote(m.note, { silent: true }); S.onRemoteNote?.(m); }
-    else if (m.type === 'note-removed') { removeNote(m.id); }
+    if (m.type === 'note') { OFF.remember(m.note); upsertNote(OFF.withPending(m.note), { silent: true }); S.onRemoteNote?.(m); if (m.contentChanged && m.by !== S.user.id) keepDeviceCopy(); }
+    else if (m.type === 'note-removed') { OFF.remember({ id: m.id, wsId: S.wsId }, true); removeNote(m.id); }
     else if (m.type === 'meta') reloadMeta();
     else if (m.type === 'comment') S.onComment?.(m);
     else if (m.type === 'workspace-deleted') { toast('This workspace was deleted'); get('/workspaces').then((w) => { S.workspaces = w; switchWorkspace(w[0].id); }); }
@@ -189,16 +259,17 @@ function buildShell() {
       h('header', { class: 'topbar' },
         h('button', { class: 'icon-btn menu-btn', 'aria-label': 'Menu', onclick: toggleDrawer }, icon('menu')),
         h('button', { class: 'icon-btn sidebar-btn', 'aria-label': 'Toggle sidebar', title: 'Toggle sidebar', onclick: () => { S.prefs.sidebarHidden = !S.prefs.sidebarHidden; savePrefs(); $app.classList.toggle('sidebar-hidden', S.prefs.sidebarHidden); } }, icon('sidebar')),
-        $crumbs, $actions),
+        $crumbs, $sync = h('button', { class: 'sync-pill', hidden: true, onclick: syncDialog }), $actions),
       $view),
     $bottom);
+  renderSync();
 }
 function toggleDrawer() { $app.classList.toggle('drawer-open'); }
 function closeDrawer() { $app.classList.remove('drawer-open'); }
 
 function render() {
   if (!S.user || !S.ws) return;
-  S.cleanup?.(); S.cleanup = null; S.onRemoteNote = null; S.onComment = null; S.onMeta = null;
+  S.cleanup?.(); S.cleanup = null; S.onRemoteNote = null; S.onComment = null; S.onMeta = null; S.onReconnect = null;
   closePopovers();
   renderSidebar(); renderBottomNav(); renderView();
   $view.scrollTop = 0; window.scrollTo(0, 0);
@@ -368,25 +439,24 @@ async function createFromTemplate(t, defaults = {}, { open = true } = {}) {
   const body = { title: defaults.title || '', icon: t.icon || '', content: t.blocks(), status: t.status, video_type: t.type, priority: t.priority || 0, ...defaults };
   if (t.category && !('category_id' in defaults)) body.category_id = S.ws.categories.find((c) => c.name.toLowerCase() === t.category.toLowerCase())?.id || null;
   try {
-    const n = await post(`/workspaces/${S.wsId}/notes`, body);
+    const n = await OFF.createNote(S.wsId, body);
     if (open) { addNote(n); navigate(`/n/${n.id}?new=1`); } else upsertNote(n);
     return n;
   } catch (e) { toast(e.message, { type: 'error' }); return null; }
 }
 async function updateNote(id, changes, message) {
-  const n = byId(S.ws.notes, id);
-  if (n) Object.assign(n, changes);
-  try {
-    const s = await patch(`/notes/${id}`, changes);
-    upsertNote(s);
-    if (message) toast(message);
-    return s;
-  } catch (e) { toast(e.message, { type: 'error' }); await loadWorkspace(); render(); return null; }
+  const n = byId(S.ws.notes, id); if (!n) return null;
+  const s = await OFF.changeProps(n, changes);
+  upsertNote(s);
+  if (message) toast(message);
+  return s;
 }
 async function trashNote(id) {
-  const s = await del(`/notes/${id}`); upsertNote(s);
-  toast('Moved to trash', { action: { label: 'Undo', run: async () => upsertNote(await post(`/notes/${id}/restore`)) } });
+  const n = byId(S.ws.notes, id); if (!n) return;
+  upsertNote(await OFF.setTrashed(n, true));
+  toast('Moved to trash', { action: { label: 'Undo', run: () => restoreNote(id) } });
 }
+async function restoreNote(id) { const n = byId(S.ws.notes, id); if (n) upsertNote(await OFF.setTrashed(n, false)); }
 
 // ---------------- note cards ----------------
 function chip(label, color, ic, cls = '') { return h('span', { class: `chip c-${color || 'gray'} ${cls}` }, ic ? (ic.length <= 3 && !/^[a-z]/.test(ic) ? h('span', { class: 'chip-emoji' }, ic) : icon(ic, 12)) : null, label); }
@@ -444,7 +514,7 @@ function noteMenu(n, anchor, point) {
     { label: 'Priority', icon: 'flag', keepOpen: true, onClick: (e) => pickPriority(e.currentTarget, n.priority, (v) => updateNote(n.id, { priority: v })) },
     { label: 'Pipeline stage', icon: 'board', keepOpen: true, onClick: (e) => pickStatus(e.currentTarget, n.status, (v) => updateNote(n.id, { status: v })) },
     { label: 'Move to folder', icon: 'folder', keepOpen: true, onClick: (e) => pickFolder(e.currentTarget, n.folder_id, (v) => updateNote(n.id, { folder_id: v })) },
-    { label: 'Duplicate', icon: 'copy', onClick: async () => upsertNote(await post(`/notes/${n.id}/duplicate`)) },
+    { label: 'Duplicate', icon: 'copy', onClick: async () => { await OFF.sync(); upsertNote(await post(`/notes/${n.id}/duplicate`)); } },
     { label: n.archived ? 'Unarchive' : 'Archive', icon: 'archive', onClick: () => updateNote(n.id, { archived: !n.archived }, n.archived ? 'Unarchived' : 'Archived') },
     { divider: true },
     { label: 'Move to trash', icon: 'trash', danger: true, onClick: () => trashNote(n.id) },
@@ -623,7 +693,7 @@ function viewList(r) {
   const content = !notes.length
     ? (ctx.trash ? emptyState('🗑️', 'Trash is empty', 'Deleted notes stay here for 30 days.') : emptyState('📝', 'Nothing here yet', Object.values(F).some((v) => v != null) ? 'No notes match these filters.' : 'Create a note to get started.', canEdit() && !ctx.trash ? h('button', { class: 'btn btn-primary', onclick: () => newNote() }, icon('plus', 15), 'New note') : null))
     : ctx.trash ? h('div', { class: 'rows' }, notes.map((n) => h('div', { class: 'row trash-row' }, h('span', { class: 'row-icon' }, n.icon || '📄'), h('span', { class: 'row-title' }, n.title || 'Untitled'), h('span', { class: 'row-time' }, 'Deleted ' + relTime(n.trashed_at)),
-      canEdit() ? h('button', { class: 'btn btn-sm btn-ghost', onclick: async () => { upsertNote(await post(`/notes/${n.id}/restore`)); toast('Restored'); } }, 'Restore') : null,
+      canEdit() ? h('button', { class: 'btn btn-sm btn-ghost', onclick: async () => { await restoreNote(n.id); toast('Restored'); } }, 'Restore') : null,
       canEdit() ? h('button', { class: 'btn btn-sm btn-ghost danger', onclick: async () => { if (await confirmDialog('Delete this note forever?')) { await api(`/notes/${n.id}?permanent=1`, { method: 'DELETE', body: {} }); removeNote(n.id); } } }, 'Delete forever') : null)))
       : S.prefs.view === 'list' ? h('div', { class: 'rows' }, notes.map(noteRow)) : h('div', { class: 'cards' }, notes.map((n) => noteCard(n)));
   return h('div', { class: 'page' }, head, ctx.trash ? null : filters, content);
@@ -727,8 +797,8 @@ function viewNote(r) {
 
 async function openNote(id, page) {
   let note;
-  try { note = await get(`/notes/${id}`); } catch (e) {
-    page.replaceChildren(emptyState('🔍', 'Note not found', e.status === 404 ? 'It may have been deleted, or you do not have access.' : e.message, h('a', { class: 'btn', href: '/' }, 'Go home'))); return;
+  try { note = await OFF.loadNote(id); } catch (e) {
+    page.replaceChildren(emptyState(OFF.isOffline(e) ? '📴' : '🔍', OFF.isOffline(e) ? 'Not available offline' : 'Note not found', e.status === 404 ? 'It may have been deleted, or you do not have access.' : e.message, h('a', { class: 'btn', href: '/' }, 'Go home'))); return;
   }
   if (parseRoute().id !== id) return;
   if (note.workspace_id !== S.wsId) {
@@ -739,12 +809,13 @@ async function openNote(id, page) {
   if (isNew) history.replaceState(null, '', `/n/${id}`);
   const readOnly = !canEdit() || !!note.trashed_at;
   let baseVersion = note.version; let dirty = false; let current = note;
+  const closeNote = readOnly ? () => {} : OFF.noteOpen(id);
 
   // --- header & title ---
   const iconBtn = h('button', { class: `note-icon ${note.icon ? '' : 'no-icon'}`, disabled: readOnly, title: 'Change icon', onclick: (e) => emojiPicker(e.currentTarget, (em) => { setProp({ icon: em }); iconBtn.textContent = em || '＋'; iconBtn.classList.toggle('no-icon', !em); }) }, note.icon || '＋');
   const title = h('textarea', { class: 'note-title', rows: 1, placeholder: 'Untitled', readOnly, value: note.title, maxLength: 300, spellcheck: true });
   const fit = () => { title.style.height = 'auto'; title.style.height = title.scrollHeight + 'px'; };
-  const saveTitle = debounce(() => setProp({ title: title.value }), 500);
+  const saveTitle = debounce(() => { if (title.value !== current.title) setProp({ title: title.value }); }, 500);
   title.addEventListener('input', () => { fit(); saveTitle(); $crumbs.querySelector('.crumb-title').textContent = title.value || 'Untitled'; });
   title.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); saveTitle.flush(); editor.focusBlock(editor.blocks[0].id, 'start'); } });
 
@@ -754,8 +825,8 @@ async function openNote(id, page) {
 
   async function setProp(changes) {
     Object.assign(current, changes);
-    try { const s = await patch(`/notes/${id}`, changes); current = { ...current, ...s }; const i = S.ws.notes.findIndex((x) => x.id === id); if (i >= 0) S.ws.notes[i] = { ...S.ws.notes[i], ...s }; else addNote(s); renderProps(); renderSidebar(); }
-    catch (e) { toast(e.message, { type: 'error' }); }
+    const s = await OFF.changeProps(current, changes);
+    current = { ...current, ...s, content: current.content }; upsertNote(s); renderProps();
   }
 
   // --- properties ---
@@ -777,6 +848,7 @@ async function openNote(id, page) {
       S.ws.members.length > 1 || n.assignee_id ? prop('Assignee', 'user', a ? h('span', { class: 'assignee' }, avatar(a, 18), a.name) : null, (el) => pickMember(el, n.assignee_id, (v) => setProp({ assignee_id: v })), 'Unassigned') : null,
     );
     const col = noteColor(n);
+    if (parseRoute().id !== id) return; // already on another screen
     page.className = `page note-page ${col ? 'c-' + col + ' has-color' : ''} ${n.priority === 4 ? 'is-urgent' : ''}`;
     renderCrumbs();
   }
@@ -799,44 +871,56 @@ async function openNote(id, page) {
 
   // --- editor ---
   const edRoot = h('div', { class: 'editor-root' });
-  const saveContent = debounce(async (force = false) => {
-    if (!dirty && !force) return;
-    const blocks = editor.getBlocks();
-    setStatus('Saving…', 'saving');
-    try {
-      const s = await patch(`/notes/${id}`, { content: blocks, baseVersion, ...(force === true ? { force: true } : {}) });
-      baseVersion = s.version; dirty = false; current = { ...current, ...s };
-      const i = S.ws.notes.findIndex((x) => x.id === id); if (i >= 0) S.ws.notes[i] = { ...S.ws.notes[i], ...s };
-      setStatus('Saved', 'saved'); banner.replaceChildren();
-    } catch (e) {
-      if (e.status === 409) showConflict(e.message);
-      else setStatus(e.status === 0 ? 'Offline — will retry' : 'Not saved', 'error');
-      if (e.status === 0) setTimeout(() => saveContent(), 5000);
-    }
+  const showSaved = () => { const r = OFF.pendingFor(id); if (r?.clash) return; if (!r) setStatus('Saved', 'saved'); else if (OFF.isOnline()) setStatus('Saving…', 'saving'); else setStatus('Saved on this device', 'saved'); };
+  const saveContent = debounce(async () => {
+    if (!dirty) return;
+    dirty = false;
+    try { const s = await OFF.changeContent(current, editor.getBlocks(), baseVersion); current = { ...current, ...s, content: undefined }; showSaved(); }
+    catch (e) { dirty = true; setStatus('Not saved', 'error'); toast(`Could not save on this device: ${e.message}`, { type: 'error' }); }
   }, 700);
+  const offs = [
+    OFF.on('saved', (m) => {
+      if (m.id !== id) return;
+      if (m.copy) { loadLatest(); return; }
+      if (m.sentContent) { baseVersion = m.version; banner.replaceChildren(); }
+      current = { ...current, ...m.note }; if (!dirty) showSaved();
+    }),
+    OFF.on('clash', (m) => { if (m.id === id) showConflict(m.message); }),
+    OFF.on('status', () => { if (!dirty && OFF.pendingFor(id)) showSaved(); }),
+  ];
   const editor = new Editor(edRoot, { blocks: note.content, readOnly, wsId: S.wsId, onChange: (blocks) => { dirty = true; setStatus('Editing…'); renderStats(blocks); saveContent(); } });
 
   function showConflict(msg) {
-    setStatus('Conflict', 'error');
-    banner.replaceChildren(h('div', { class: 'banner warn' }, icon('alert', 16), h('span', null, msg),
-      h('button', { class: 'btn btn-sm', onclick: loadLatest }, 'Load their version'),
-      h('button', { class: 'btn btn-sm btn-ghost', onclick: () => saveContent.flush(true) }, 'Keep mine')));
+    setStatus('Waiting for your choice', 'error');
+    const pick = (choice, done) => async (e) => {
+      const btns = banner.querySelectorAll('button'); btns.forEach((b) => { b.disabled = true; });
+      try { if (dirty) { saveContent.cancel(); dirty = false; await OFF.changeContent(current, editor.getBlocks(), baseVersion); } await OFF.resolveClash(id, choice, title.value); banner.replaceChildren(); if (choice === 'theirs') await loadLatest(); if (done) toast(done); }
+      catch (ex) { btns.forEach((b) => { b.disabled = false; }); toast(ex.message, { type: 'error' }); }
+    };
+    banner.replaceChildren(h('div', { class: 'banner warn clash' }, icon('alert', 16), h('span', null, `${msg}. Nothing is lost: whichever you choose, the other version can still be found.`),
+      h('button', { class: 'btn btn-sm btn-primary', onclick: pick('both') }, 'Keep both'),
+      h('button', { class: 'btn btn-sm', onclick: pick('theirs', 'Using their version. Yours is in Version history.') }, 'Use theirs'),
+      h('button', { class: 'btn btn-sm', onclick: pick('mine', 'Using your version. Theirs is in Version history.') }, 'Use mine')));
   }
   async function loadLatest() {
-    const fresh = await get(`/notes/${id}`);
+    const fresh = await OFF.loadNote(id);
     baseVersion = fresh.version; dirty = false; current = fresh; editor.setBlocks(fresh.content); title.value = fresh.title; fit(); renderProps(); renderStats(fresh.content);
     banner.replaceChildren(); setStatus('Up to date', 'saved');
   }
+  const hasMine = () => dirty || !!OFF.pendingFor(id)?.content;
+  // Back online: show newer text if someone else changed it and we have nothing of our own waiting.
+  S.onReconnect = async () => { if (hasMine()) return; try { const n = await OFF.loadNote(id); if (n.version > baseVersion && !hasMine() && parseRoute().id === id) { await loadLatest(); toast('This note was updated'); } } catch { /* offline again */ } };
   S.onRemoteNote = (m) => {
     if (m.note.id !== id) return;
-    const n = m.note;
+    if (m.by === S.user.id && OFF.status().syncing) return; // our own save coming back
+    const n = OFF.withPending(m.note);
     current = { ...current, ...n, tags: n.tags };
     if (document.activeElement !== title) { title.value = n.title; fit(); }
     renderProps();
-    if (m.contentChanged && n.version > baseVersion) {
+    if (m.contentChanged && m.note.version > baseVersion && !OFF.pendingFor(id)?.clash) {
       const who = member(m.by)?.name || 'Someone';
-      if (!dirty && !edRoot.contains(document.activeElement)) { loadLatest(); toast(`${who} updated this note`); }
-      else banner.replaceChildren(h('div', { class: 'banner' }, icon('users', 16), h('span', null, `${who} just edited this note.`), h('button', { class: 'btn btn-sm', onclick: loadLatest }, 'Load latest')));
+      if (!hasMine() && !edRoot.contains(document.activeElement)) { loadLatest(); toast(`${who} updated this note`); }
+      else banner.replaceChildren(h('div', { class: 'banner' }, icon('users', 16), h('span', null, `${who} just edited this note.`), h('button', { class: 'btn btn-sm', onclick: async () => { if (hasMine()) { saveContent.flush(); await OFF.sync(); } else loadLatest(); } }, 'Load latest')));
     }
   };
   S.onMeta = () => renderProps();
@@ -844,18 +928,19 @@ async function openNote(id, page) {
   // --- comments ---
   const commentsBox = h('section', { class: 'comments' });
   async function loadComments() {
-    let list = []; try { list = await get(`/notes/${id}/comments`); } catch { /* ignore */ }
+    const list = await OFF.loadComments(id);
     const input = h('textarea', { class: 'input', rows: 2, placeholder: S.ws.members.length > 1 ? 'Leave a comment for the team…' : 'Add a comment or reminder…' });
-    const send = async () => { const body = input.value.trim(); if (!body) return; input.value = ''; await post(`/notes/${id}/comments`, { body }); loadComments(); };
+    const send = async () => { const body = input.value.trim(); if (!body) return; input.value = ''; await OFF.addComment(id, body, S.user); loadComments(); };
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send(); });
     commentsBox.replaceChildren(h('h3', null, icon('comment', 16), 'Comments', list.length ? h('span', { class: 'count' }, list.length) : null),
       ...list.map((c) => h('div', { class: 'comment' }, avatar({ name: c.name || 'Deleted user', color: c.color }, 28),
-        h('div', { class: 'comment-body' }, h('div', { class: 'comment-meta' }, h('b', null, c.name || 'Deleted user'), h('span', { class: 'muted' }, relTime(c.created_at)),
-          c.user_id === S.user.id || S.ws.workspace.role === 'owner' ? h('button', { class: 'icon-btn sm', 'aria-label': 'Delete comment', onclick: async () => { await del(`/comments/${c.id}`); loadComments(); } }, icon('x', 13)) : null),
+        h('div', { class: 'comment-body' }, h('div', { class: 'comment-meta' }, h('b', null, c.name || 'Deleted user'), h('span', { class: 'muted' }, c.waiting ? 'waiting to be sent' : relTime(c.created_at)),
+          c.waiting ? null : c.user_id === S.user.id || S.ws.workspace.role === 'owner' ? h('button', { class: 'icon-btn sm', 'aria-label': 'Delete comment', onclick: async () => { await del(`/comments/${c.id}`); loadComments(); } }, icon('x', 13)) : null),
         h('p', null, c.body)))),
       h('div', { class: 'comment-new' }, avatar(S.user, 28), input, h('button', { class: 'btn btn-primary btn-sm', onclick: send }, 'Send')));
   }
   S.onComment = (m) => { if (m.noteId === id) loadComments(); };
+  offs.push(OFF.on('comment-sent', (c) => { if (c.noteId === id) loadComments(); }));
   loadComments();
 
   // --- top bar ---
@@ -868,13 +953,15 @@ async function openNote(id, page) {
       h('span', { class: 'crumb-sep hide-mobile' }, '/'),
       h('span', { class: 'crumb crumb-title' }, current.title || 'Untitled'));
   }
-  const pinBtn = () => h('button', { class: `icon-btn ${current.pinned ? 'on' : ''}`, title: current.pinned ? 'Unpin' : 'Pin', 'aria-label': 'Pin', onclick: async (e) => { await setProp({ pinned: !current.pinned }); e.currentTarget.classList.toggle('on', !!current.pinned); } }, icon('star'));
+  const pinBtn = () => h('button', { class: `icon-btn ${current.pinned ? 'on' : ''}`, title: current.pinned ? 'Unpin' : 'Pin', 'aria-label': 'Pin', onclick: async (e) => { const b = e.currentTarget; await setProp({ pinned: !current.pinned }); b.classList.toggle('on', !!current.pinned); } }, icon('star'));
   setTop([], [
     h('button', { class: 'btn btn-ghost btn-sm', title: 'Teleprompter', onclick: () => openPrompter(current.title, editor.getBlocks()) }, icon('prompter', 16), h('span', { class: 'hide-mobile' }, 'Teleprompter')),
     !readOnly ? pinBtn() : null,
     h('button', { class: 'icon-btn', 'aria-label': 'More', onclick: (e) => noteActions(e.currentTarget) }, icon('more'))]);
   renderCrumbs();
 
+  const saveNow = async () => { saveTitle.cancel(); saveContent.cancel(); if (title.value !== current.title) await setProp({ title: title.value }); if (dirty) { dirty = false; await OFF.changeContent(current, editor.getBlocks(), baseVersion); } };
+  const settle = async () => { await saveNow(); await OFF.sync(); };
   function noteActions(anchor) {
     const others = S.workspaces.filter((w) => w.id !== S.wsId && w.role !== 'viewer');
     menu(anchor, [
@@ -883,13 +970,14 @@ async function openNote(id, page) {
       { label: 'Copy link', icon: 'link', onClick: () => navigator.clipboard?.writeText(location.href).then(() => toast('Link copied — teammates can open it after signing in')) },
       { label: 'Export as Markdown', icon: 'download', onClick: () => download(`${(current.title || 'note').replace(/[^\w\- ]+/g, '').trim() || 'note'}.md`, toMarkdown(current.title, editor.getBlocks())) },
       { label: 'Copy as plain text', icon: 'copy', onClick: () => navigator.clipboard?.writeText(toScript(editor.getBlocks()).map((b) => b.text).join('\n\n')).then(() => toast('Copied')) },
-      !readOnly ? { label: 'Duplicate', icon: 'copy', onClick: async () => { saveContent.flush(); const s = await post(`/notes/${id}/duplicate`); addNote(s); navigate(`/n/${s.id}`); } } : null,
+      !readOnly ? { label: 'Version history', icon: 'clock', onClick: async () => { await settle(); historyDialog(current, loadLatest); } } : null,
+      !readOnly ? { label: 'Duplicate', icon: 'copy', onClick: async () => { await settle(); const s = await post(`/notes/${id}/duplicate`); addNote(s); navigate(`/n/${s.id}`); } } : null,
       !readOnly && others.length ? { label: 'Move to workspace…', icon: 'users', keepOpen: true, onClick: (e) => menu(e.currentTarget, others.map((w) => ({ label: w.name, emoji: w.icon, onClick: async () => {
-        saveContent.flush(); await patch(`/notes/${id}`, { workspace_id: w.id }); toast(`Moved to ${w.name}`); await switchWorkspace(w.id, { navigateHome: false }); navigate(`/n/${id}`);
+        await settle(); if (OFF.pendingFor(id)) { toast('Some changes to this note are still waiting to be sent. Try again when they are.', { type: 'error' }); return; } await patch(`/notes/${id}`, { workspace_id: w.id }); toast(`Moved to ${w.name}`); await switchWorkspace(w.id, { navigateHome: false }); navigate(`/n/${id}`);
       } })), { keepOthers: true }) } : null,
       !readOnly ? { label: current.archived ? 'Unarchive' : 'Archive', icon: 'archive', onClick: () => setProp({ archived: !current.archived }).then(() => toast(current.archived ? 'Archived' : 'Unarchived')) } : null,
       { divider: true },
-      !readOnly ? { label: 'Move to trash', icon: 'trash', danger: true, onClick: async () => { saveContent.flush(); await trashNote(id); navigate('/notes'); } } : null,
+      !readOnly ? { label: 'Move to trash', icon: 'trash', danger: true, onClick: async () => { await saveNow(); await trashNote(id); navigate('/notes'); } } : null,
     ].filter(Boolean));
   }
 
@@ -908,18 +996,19 @@ async function openNote(id, page) {
   vv?.addEventListener('resize', placeBar); vv?.addEventListener('scroll', placeBar);
   if (mbar) document.body.append(mbar);
 
-  const onHide = () => { if (document.visibilityState === 'hidden' && dirty) { saveContent.cancel(); api(`/notes/${id}`, { method: 'PATCH', body: { content: editor.getBlocks(), baseVersion }, keepalive: true }).then((s) => { baseVersion = s.version; dirty = false; }).catch(() => {}); } };
+  const onHide = () => { if (document.visibilityState === 'hidden' && !readOnly) saveNow(); };
   document.addEventListener('visibilitychange', onHide);
   S.cleanup = () => {
-    if (dirty) saveContent.flush(); else saveContent.cancel();
-    saveTitle.flush?.(); editor.destroy(); mbar?.remove();
+    if (!readOnly) saveNow().finally(closeNote);
+    offs.forEach((f) => f()); S.onReconnect = null;
+    editor.destroy(); mbar?.remove();
     document.removeEventListener('visibilitychange', onHide);
     vv?.removeEventListener('resize', placeBar); vv?.removeEventListener('scroll', placeBar);
   };
 
   page.replaceChildren(
     note.trashed_at ? h('div', { class: 'banner warn' }, icon('trash', 16), h('span', null, 'This note is in the trash.'),
-      canEdit() ? h('button', { class: 'btn btn-sm', onclick: async () => { upsertNote(await post(`/notes/${id}/restore`)); render(); } }, 'Restore') : null) : null,
+      canEdit() ? h('button', { class: 'btn btn-sm', onclick: async () => { await restoreNote(id); await OFF.sync(); render(); } }, 'Restore') : null) : null,
     !canEdit() ? h('div', { class: 'banner' }, icon('user', 16), h('span', null, 'You have view-only access to this workspace. You can still comment.')) : null,
     banner,
     h('div', { class: 'note-head' }, iconBtn, title),
@@ -927,8 +1016,31 @@ async function openNote(id, page) {
     !readOnly ? h('div', { class: 'editor-tail', onclick: () => editor.focusEnd() }) : null,
     commentsBox);
   renderProps(); renderStats(); fit();
+  if (note.waiting) showSaved();
+  if (OFF.pendingFor(id)?.clash) showConflict(OFF.pendingFor(id).clash);
   requestAnimationFrame(fit);
   if (isNew) title.focus();
+}
+
+// ---------------- version history ----------------
+async function historyDialog(note, onRestored) {
+  let list; try { list = await get(`/notes/${note.id}/history`); } catch (e) { toast(OFF.isOffline(e) ? 'Version history needs a connection' : e.message, { type: 'error' }); return; }
+  if (!list.length) { toast('No older versions yet. They are saved as you write.'); return; }
+  const when = (t) => new Date(t).toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const side = h('div', { class: 'hist-list' }); const view = h('div', { class: 'hist-view' });
+  let shown = null;
+  const show = async (v) => {
+    side.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.id === v.id));
+    let full; try { full = await get(`/notes/${note.id}/history/${v.id}`); } catch (e) { toast(e.message, { type: 'error' }); return; }
+    shown?.destroy(); const root = h('div', { class: 'editor-root' });
+    shown = new Editor(root, { blocks: full.content, readOnly: true, wsId: S.wsId, onChange: () => {} });
+    view.replaceChildren(h('div', { class: 'hist-head' }, h('h2', null, full.title || 'Untitled'),
+      h('button', { class: 'btn btn-primary btn-sm', onclick: async (e) => { e.currentTarget.disabled = true; try { await post(`/notes/${note.id}/history/${v.id}/restore`); m.close(); await onRestored(); toast('Version restored. The text you had before is in the history too.'); } catch (ex) { toast(ex.message, { type: 'error' }); e.target.disabled = false; } } }, icon('refresh', 14), 'Restore this version')), root);
+  };
+  side.replaceChildren(...list.map((v) => h('button', { dataset: { id: v.id }, onclick: () => show(v) }, h('b', null, when(v.written_at)),
+    h('small', { class: 'muted' }, `${v.name || 'Someone'} · ${v.word_count.toLocaleString()} words${v.reason === 'set-aside' ? ' · set aside' : ''}`))));
+  const m = modal({ title: 'Version history', body: h('div', { class: 'history' }, side, view), wide: true, cls: 'history-modal' });
+  show(list[0]);
 }
 
 function download(name, text) {
@@ -1000,7 +1112,7 @@ function openPalette() {
     if (!items.length) list.replaceChildren(h('p', { class: 'muted pal-empty' }, 'No results'));
     list.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
   };
-  const search = debounce(async () => { const t = input.value.trim(); if (t.length < 2) { serverHits = []; draw(); return; } try { serverHits = await get(`/workspaces/${S.wsId}/search?q=${encodeURIComponent(t)}`); } catch { serverHits = []; } draw(); }, 200);
+  const search = debounce(async () => { const t = input.value.trim(); if (t.length < 2) { serverHits = []; draw(); return; } try { serverHits = OFF.isOnline() ? await get(`/workspaces/${S.wsId}/search?q=${encodeURIComponent(t)}`) : await OFF.searchDevice(S.wsId, t); } catch { serverHits = await OFF.searchDevice(S.wsId, t).catch(() => []); } draw(); }, 200);
   input.addEventListener('input', () => { idx = 0; draw(); search(); });
   input.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowDown') { e.preventDefault(); idx = Math.min(items.length - 1, idx + 1); draw(); }
@@ -1037,7 +1149,11 @@ function openSettings(tab = 'profile') {
         row('Avatar colour', h('div', { class: 'color-grid inline-grid' }, COLORS.map((c) => h('button', { class: `swatch c-${c} ${S.user.color === c ? 'on' : ''}`, 'aria-label': c, onclick: async () => { const r = await patch('/auth/me', { color: c }); S.user = r.user; show('profile'); renderSidebar(); } })))),
         row('Email', h('span', { class: 'muted' }, S.user.email)),
         h('h3', null, 'Change password'), h('div', { class: 'stack' }, cur, nw, h('button', { class: 'btn btn-sm', onclick: async () => { try { await patch('/auth/me', { currentPassword: cur.value, newPassword: nw.value }); cur.value = nw.value = ''; toast('Password changed'); } catch (e) { toast(e.message, { type: 'error' }); } } }, 'Update password')),
-        h('div', { class: 'set-foot' }, h('button', { class: 'btn btn-ghost', onclick: async () => { await post('/auth/logout'); location.href = '/'; } }, icon('logout', 16), 'Sign out')));
+        h('div', { class: 'set-foot' }, h('button', { class: 'btn btn-ghost', onclick: async () => {
+          await OFF.sync(); const n = OFF.status().waiting;
+          if (n && !await confirmDialog(`${n} change${n === 1 ? ' has' : 's have'} not been sent to the server yet and will be lost if you sign out now.`, { confirm: 'Sign out anyway' })) return;
+          await post('/auth/logout'); await OFF.forget(); location.href = '/';
+        } }, icon('logout', 16), 'Sign out')));
     },
     appearance(el) {
       const seg = (key, opts) => h('div', { class: 'seg seg-text' }, opts.map(([v, l]) => h('button', { class: S.prefs[key] === v ? 'on' : '', onclick: () => { S.prefs[key] = v; savePrefs(); applyTheme(); render(); show('appearance'); } }, l)));
@@ -1121,6 +1237,18 @@ function openSettings(tab = 'profile') {
         ios && !standalone ? h('p', { class: 'muted small' }, 'Tip: on iPhone the app opens full-screen without browser bars once added to the Home Screen.') : null);
     },
     async admin(el) {
+      const box = h('div', { class: 'backup-box' });
+      const drawBackups = (b) => {
+        const last = b.backups[0]; const size = (n) => (n > 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.ceil(n / 1024)} KB`);
+        box.replaceChildren(h('h3', null, 'Backups'),
+          h('p', { class: 'muted small' }, b.enabled ? `A copy of all notes and pictures is saved every day in ${b.dir}. The last ${b.keep} are kept.` : 'Daily backups are switched off (BACKUPS=false).'),
+          b.lastError ? h('div', { class: 'banner warn' }, icon('alert', 16), h('span', null, `The last backup failed: ${b.lastError.message}`)) : null,
+          h('div', { class: 'inline' }, h('span', null, last ? `Last backup: ${relTime(last.created_at)}` : 'No backup yet. The first one is made shortly after the server starts.'),
+            h('button', { class: 'btn btn-sm', onclick: async (e) => { e.currentTarget.disabled = true; try { drawBackups(await post('/admin/backups')); toast('Backup saved'); } catch (ex) { toast(ex.message, { type: 'error' }); drawBackups(await get('/admin/backups')); } } }, 'Back up now')),
+          b.backups.length ? h('div', { class: 'backup-list' }, b.backups.map((x) => h('a', { href: `/api/admin/backups/${x.name}`, download: x.name }, icon('download', 14), h('span', null, x.name), h('small', { class: 'muted' }, size(x.size))))) : null,
+          h('p', { class: 'muted small' }, 'Downloads contain every note and account on this server, so store them somewhere private. The README explains how to restore one.'));
+      };
+      el.append(box); drawBackups(await get('/admin/backups'));
       el.append(h('h3', null, 'Users on this server'), h('p', { class: 'muted small' }, 'Sign-ups are ' + (S.config.allowRegistration ? 'open (set ALLOW_REGISTRATION=false to close them; invite links still work).' : 'closed. People can still join with an invite link.')));
       const users = await get('/admin/users');
       el.append(h('div', { class: 'member-list' }, users.map((u) => h('div', { class: 'member' }, avatar(u, 32),
