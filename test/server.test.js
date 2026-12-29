@@ -3,6 +3,7 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
+const crypto = require('node:crypto'); const http = require('node:http');
 const { DatabaseSync } = require('node:sqlite');
 const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path');
 
@@ -10,8 +11,32 @@ const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'sn-test-'));
 const PORT = 30000 + Math.floor(Math.random() * 20000);
 const BASE = `http://127.0.0.1:${PORT}`;
 let proc;
+// Stands in for Apple's and Google's push services, and for the phones that decrypt what arrives.
+const phones = { host: '', got: [], byPath: {}, status: 201 };
+const pushService = http.createServer((req, res) => {
+  const parts = []; req.on('data', (c) => parts.push(c)); req.on('end', () => {
+    const phone = phones.byPath[req.url]; const status = phone.gone ? 410 : phones.status;
+    if (status === 201) phones.got.push({ to: phone.name, ...phone.open(Buffer.concat(parts)), headers: req.headers });
+    res.writeHead(status).end();
+  });
+});
+function newPhone(name) {
+  const dh = crypto.createECDH('prime256v1'); dh.generateKeys(); const auth = crypto.randomBytes(16); const url = `/push/${name}-${crypto.randomBytes(4).toString('hex')}`;
+  const hkdf = (k, s, i, n) => Buffer.from(crypto.hkdfSync('sha256', k, s, i, n));
+  phones.byPath[url] = { name, open: (b) => {
+    const salt = b.subarray(0, 16); const theirs = b.subarray(21, 21 + b[20]); const data = b.subarray(21 + b[20]);
+    const ikm = hkdf(dh.computeSecret(theirs), auth, Buffer.concat([Buffer.from('WebPush: info\0'), dh.getPublicKey(), theirs]), 32);
+    const d = crypto.createDecipheriv('aes-128-gcm', hkdf(ikm, salt, Buffer.from('Content-Encoding: aes128gcm\0'), 16), hkdf(ikm, salt, Buffer.from('Content-Encoding: nonce\0'), 12));
+    d.setAuthTag(data.subarray(-16)); const text = Buffer.concat([d.update(data.subarray(0, -16)), d.final()]);
+    assert.equal(text.at(-1), 2); return JSON.parse(text.subarray(0, -1));
+  } };
+  return { url, sub: { endpoint: `http://${phones.host}${url}`, keys: { p256dh: dh.getPublicKey().toString('base64url'), auth: auth.toString('base64url') }, device: name } };
+}
+const wait = (ms) => new Promise((r) => { setTimeout(r, ms); });
+const arrived = async () => { await wait(350); return phones.got.splice(0).map((m) => `${m.to}: ${m.title} | ${m.body}`); };
+const db = (sql, ...a) => { const d = new DatabaseSync(path.join(DATA, fs.readdirSync(DATA).find((f) => /\.db$/.test(f)))); try { d.exec('PRAGMA busy_timeout = 3000'); return /^select/i.test(sql) ? d.prepare(sql).get(...a) : d.prepare(sql).run(...a); } finally { d.close(); } };
 async function boot() {
-  proc = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(__dirname, '..', 'server', 'index.js')], { env: { ...process.env, DATA_DIR: DATA, PORT }, stdio: ['ignore', 'ignore', 'inherit'] });
+  proc = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(__dirname, '..', 'server', 'index.js')], { env: { ...process.env, DATA_DIR: DATA, PORT, PUSH_TEST_HOST: phones.host, REMINDER_CHECK_MS: 100 }, stdio: ['ignore', 'ignore', 'inherit'] });
   for (let i = 0; i < 100; i++) { try { if ((await fetch(BASE + '/healthz')).ok) return; } catch { /* starting */ } await new Promise((r) => setTimeout(r, 50)); }
   throw new Error('The server did not start');
 }
@@ -28,18 +53,19 @@ function person() {
 const p = (text) => [{ id: 'b1', type: 'p', text }];
 const words = (n, w = 'word') => p(Array(n).fill(w).join(' '));
 const ana = person(); const ben = person(); const eve = person();
-let personal; let team; let anaId;
+let personal; let team; let anaId; let benId;
 
 before(async () => {
+  await new Promise((r) => { pushService.listen(0, '127.0.0.1', r); }); phones.host = `127.0.0.1:${pushService.address().port}`;
   await boot();
   anaId = (await ana('POST', '/api/auth/register', { name: 'Ana Owner', email: 'ana@example.com', password: 'password1' })).user.id;
   personal = (await ana('GET', '/api/workspaces'))[0].id;
   team = (await ana('POST', '/api/workspaces', { name: 'Team' })).id;
   const { code } = await ana('GET', `/api/workspaces/${team}/invite`);
-  await ben('POST', '/api/auth/register', { name: 'Ben Editor', email: 'ben@example.com', password: 'password1', invite: code });
+  benId = (await ben('POST', '/api/auth/register', { name: 'Ben Editor', email: 'ben@example.com', password: 'password1', invite: code })).user.id;
   await eve('POST', '/api/auth/register', { name: 'Eve Other', email: 'eve@example.com', password: 'password1' });
 });
-after(async () => { await stop(); fs.rmSync(DATA, { recursive: true, force: true }); });
+after(async () => { await stop(); pushService.close(); fs.rmSync(DATA, { recursive: true, force: true }); });
 
 test('a note sent twice with the same id is one note', async () => {
   const body = { id: 'AAAAbbbb1234', title: 'Offline idea', content: p('hello') };
@@ -67,6 +93,82 @@ test('a real clash keeps both, once', async () => {
   assert.equal((await ana('GET', `/api/notes/${n.id}`)).content[0].text, 'from ben');
   assert.equal((await ana('GET', '/api/notes/COPYbbbb1234')).content[0].text, 'from ana');
   assert.equal((await ana('GET', `/api/workspaces/${team}/data`)).notes.filter((x) => x.title.startsWith('Script (')).length, 1);
+});
+
+test('notifications are encrypted exactly as the standard describes', () => {
+  // The worked example from RFC 8291, appendix A.
+  const { encrypt, endpointAllowed } = require('../server/push');
+  const out = encrypt('When I grow up, I want to be a watermelon', 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4', 'BTBZMqHH6r4Tts7J_aSIgg',
+    { privateKey: Buffer.from('yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw', 'base64url'), salt: Buffer.from('DGv6ra1nlYgDCS1FRnbzlw', 'base64url') });
+  assert.equal(out.toString('base64url'), 'DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN');
+  for (const ok of ['https://web.push.apple.com/abc', 'https://fcm.googleapis.com/fcm/send/x', 'https://updates.push.services.mozilla.com/wpush/v2/x']) assert.ok(endpointAllowed(ok), ok);
+  for (const no of ['http://web.push.apple.com/x', 'https://192.168.0.1/x', 'https://evilpush.apple.com.example.com/x', 'https://fcm.googleapis.com:8443/x', 'https://a@fcm.googleapis.com/x', 'nonsense']) assert.ok(!endpointAllowed(no), no);
+});
+
+test('tasks: told at once, reminded every 24 hours, and the giver is told when it is done', async () => {
+  const anaPhone = newPhone('ana'); const benPhone = newPhone('ben'); const benMac = newPhone('ben-mac');
+  await ana('POST', '/api/push/subscribe', anaPhone.sub); await ben('POST', '/api/push/subscribe', benPhone.sub); await ben('POST', '/api/push/subscribe', benMac.sub);
+  await ben('POST', '/api/push/subscribe', { ...benPhone.sub, endpoint: 'https://example.com/x' }, { status: 400 });
+  const body = { id: 'TASKbbbb1234', title: 'Find 5 computers', content: p('on eBay'), assignee_id: benId, task: true };
+  const n = await ana('POST', `/api/workspaces/${team}/notes`, body);
+  assert.equal(n.task_by, anaId); assert.ok(n.task_at); assert.equal(n.task_done_at, null);
+  await ana('POST', `/api/workspaces/${team}/notes`, body); // sent again after a lost connection
+  await ana('PATCH', `/api/notes/${n.id}`, { task: true, assignee_id: benId, title: body.title });
+  assert.deepEqual((await arrived()).sort(), ['ben-mac: 📋 New task from Ana | Find 5 computers', 'ben: 📋 New task from Ana | Find 5 computers']);
+
+  const due = () => db('SELECT task_remind_at AS t FROM notes WHERE id = ?', n.id).t; const DAY = 864e5;
+  assert.ok(Math.abs(due() - Date.now() - DAY) < 10000, 'first reminder after 24 hours');
+  assert.deepEqual(await arrived(), [], 'nothing before then');
+  await ben('POST', '/api/push/unsubscribe', { endpoint: benMac.sub.endpoint });
+  const later = () => db('UPDATE notes SET task_remind_at = ? WHERE id = ?', Date.now() - 1000, n.id);
+  later(); assert.deepEqual(await arrived(), ['ben: ⏰ Reminder: task from Ana | Find 5 computers']);
+  assert.ok(due() - Date.now() > DAY - 10000, 'and the next one a day later');
+  assert.deepEqual(await arrived(), [], 'one reminder, not one every minute');
+  db('UPDATE notes SET task_remind_at = ? WHERE id = ?', Date.now() - 5 * DAY - 1000, n.id); // the server was off for 5 days
+  assert.equal((await arrived()).length, 1); assert.ok(due() > Date.now());
+  let list = await ben('GET', '/api/notifications'); assert.equal(list.unread, 1, 'reminders replace each other'); assert.equal(list.items[0].note_id, n.id);
+
+  // Ben adds his links and ticks it.
+  const done = await ben('PATCH', `/api/notes/${n.id}`, { content: p('https://ebay.example/1'), baseVersion: n.version, task_done: true });
+  assert.equal(done.task_done_by, benId);
+  await ben('PATCH', `/api/notes/${n.id}`, { task_done: true });
+  assert.deepEqual(await arrived(), ['ana: ✅ Ben finished a task | Find 5 computers']);
+  assert.equal(due(), null); assert.equal((await ben('GET', '/api/notifications')).unread, 0);
+  assert.equal((await ana('GET', '/api/notifications')).unread, 1);
+  assert.equal((await ana('POST', '/api/notifications/read', { noteId: n.id })).unread, 0);
+
+  await ana('PATCH', `/api/notes/${n.id}`, { task_done: false });
+  assert.deepEqual(await arrived(), ['ben: 📋 Ana reopened a task | Find 5 computers']);
+  assert.ok(due() > Date.now());
+  // Bin, archive and "nobody" all stop the reminders.
+  await ana('DELETE', `/api/notes/${n.id}`); later(); assert.deepEqual(await arrived(), []); assert.equal((await ben('GET', '/api/notifications')).unread, 0);
+  await ana('POST', `/api/notes/${n.id}/restore`); assert.equal((await arrived()).length, 1, 'and they go on after restoring');
+  await ana('PATCH', `/api/notes/${n.id}`, { archived: true }); later(); assert.deepEqual(await arrived(), []);
+  await ana('PATCH', `/api/notes/${n.id}`, { archived: false, assignee_id: null }); assert.deepEqual(await arrived(), []); assert.equal(due(), null);
+  await ana('PATCH', `/api/notes/${n.id}`, { task: false }); assert.equal((await ana('GET', `/api/notes/${n.id}`)).task_at, null);
+
+  // Assigning a normal note stays quiet, and a task for yourself only reminds.
+  const quiet = await ana('POST', `/api/workspaces/${team}/notes`, { title: 'Just assigned', content: p('x'), assignee_id: benId }); assert.equal(quiet.task_at, null);
+  const own = await ana('POST', `/api/workspaces/${team}/notes`, { title: 'My own', content: p('x'), assignee_id: anaId, task: true }); assert.deepEqual(await arrived(), []);
+  db('UPDATE notes SET task_remind_at = 1 WHERE id = ?', own.id); assert.deepEqual(await arrived(), ['ana: ⏰ Reminder: your task | My own']);
+  await ana('PATCH', `/api/notes/${own.id}`, { task_done: true }); assert.deepEqual(await arrived(), []);
+
+  // Phones that are gone are forgotten; the test button reports problems.
+  await ben('POST', '/api/push/test', { endpoint: benPhone.sub.endpoint }); assert.equal((await arrived()).length, 1);
+  phones.byPath[benPhone.url].gone = true; await ben('POST', '/api/push/test', { endpoint: benPhone.sub.endpoint }, { status: 502 });
+  assert.equal((await ben('GET', '/api/push')).devices.length, 0);
+});
+
+test('tasks: people who can only view can tick their own, nobody else can', async () => {
+  const mine = await ana('POST', `/api/workspaces/${team}/notes`, { title: 'For Ben', content: p('x'), assignee_id: benId, task: true });
+  const other = await ana('POST', `/api/workspaces/${team}/notes`, { title: 'For Ana', content: p('x'), assignee_id: anaId, task: true });
+  await ana('PATCH', `/api/workspaces/${team}/members/${benId}`, { role: 'viewer' });
+  await ben('PATCH', `/api/notes/${mine.id}`, { task_done: true, title: 'changed' }, { status: 403 });
+  assert.ok((await ben('PATCH', `/api/notes/${mine.id}`, { task_done: true })).task_done_at);
+  await ben('PATCH', `/api/notes/${other.id}`, { task_done: true }, { status: 403 });
+  await ana('PATCH', `/api/workspaces/${team}/members/${benId}`, { role: 'editor' });
+  await eve('PATCH', `/api/notes/${mine.id}`, { task_done: false }, { status: 404 });
+  await stop(); await boot(); assert.ok((await ana('GET', '/api/push')).key, 'the server keeps working after a restart');
 });
 
 test('version history: saved when it matters, restorable, private', async () => {

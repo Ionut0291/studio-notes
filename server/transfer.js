@@ -66,7 +66,7 @@ function removeSessions(file) {
   try {
     d.exec('PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;');
     const has = (t) => d.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?").get(t);
-    for (const t of ['sessions', 'oauth_tokens']) if (has(t)) d.exec(`DELETE FROM ${t}`);
+    for (const t of ['sessions', 'oauth_tokens', 'push_devices']) if (has(t)) d.exec(`DELETE FROM ${t}`);
     d.exec('VACUUM');
   } finally { d.close(); }
 }
