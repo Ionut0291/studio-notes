@@ -3,8 +3,10 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { db, q, DATA_DIR } = require('./db');
-const backups = require('./backup').createBackups({ db, dataDir: DATA_DIR });
+const database = require('./db');
+const { q, DATA_DIR } = database;
+const { createBackups, snapshot, backupDir } = require('./backup');
+const backups = createBackups({ database, dataDir: DATA_DIR });
 const { getPreview } = require('./preview');
 
 const PORT = Number(process.env.PORT || 3000);
@@ -45,6 +47,14 @@ function verifyPassword(pw, stored) {
 
 const str = (v, max = 200) => (v == null ? '' : String(v)).slice(0, max);
 const color = (v, fallback = 'gray') => (COLORS.includes(v) ? v : fallback);
+// An emoji, or a small picture made by the app and stored right here, so it shows offline and to everyone in the workspace.
+const ICON_PICTURE = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+const iconValue = (v) => {
+  const s = String(v ?? '');
+  if (!s.startsWith('data:')) return str(s, 16);
+  if (s.length > 60000 || !ICON_PICTURE.test(s)) bad('That picture cannot be used as an icon');
+  return s;
+};
 const dateStr = (v) => (v == null || v === '' ? null : /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : bad('Dates must look like 2026-01-31'));
 
 function parseCookies(header) {
@@ -106,7 +116,7 @@ setInterval(() => { for (const set of streams.values()) for (const c of set) c.r
 function currentUser(req) {
   const token = parseCookies(req.headers.cookie).sn_session;
   if (!token) return null;
-  const row = q.get(`SELECT u.id, u.email, u.name, u.color, u.is_admin, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?`, token);
+  const row = q.get(`SELECT u.id, u.email, u.name, u.color, u.icon, u.is_admin, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?`, token);
   if (!row || row.expires_at < now()) return null;
   return row;
 }
@@ -131,7 +141,7 @@ function requireRole(wsId, user, need = 'viewer') {
 }
 
 // ---------- domain helpers ----------
-function publicUser(u) { return u && { id: u.id, email: u.email, name: u.name, color: u.color, isAdmin: !!u.is_admin }; }
+function publicUser(u) { return u && { id: u.id, email: u.email, name: u.name, color: u.color, icon: u.icon || '', isAdmin: !!u.is_admin }; }
 
 const DEFAULT_CATEGORIES = [
   ['Video idea', 'red', '💡'], ['Script', 'blue', '📝'], ['Research', 'teal', '🔎'],
@@ -266,7 +276,7 @@ const routes = [];
 const route = (method, pattern, handler, opts = {}) => {
   const keys = [];
   const re = new RegExp('^' + pattern.replace(/:(\w+)/g, (_, k) => { keys.push(k); return '([^/]+)'; }) + '$');
-  routes.push({ method, re, keys, handler, auth: opts.auth !== false });
+  routes.push({ method, re, keys, handler, auth: opts.auth !== false, rawBody: !!opts.rawBody });
 };
 
 route('GET', '/api/config', ({ user }) => ({ appName: APP_NAME, version: VERSION, allowRegistration: ALLOW_REGISTRATION, hasUsers: !!q.get('SELECT 1 AS x FROM users LIMIT 1'), user: publicUser(user) }), { auth: false });
@@ -315,6 +325,7 @@ route('POST', '/api/auth/logout', ({ req }) => {
 route('PATCH', '/api/auth/me', ({ user, body }) => {
   if (body.name != null) { const n = str(body.name, 80).trim(); if (!n) bad('Name cannot be empty'); q.run('UPDATE users SET name = ? WHERE id = ?', n, user.id); }
   if (body.color != null) q.run('UPDATE users SET color = ? WHERE id = ?', color(body.color, 'blue'), user.id);
+  if (body.icon != null) q.run('UPDATE users SET icon = ? WHERE id = ?', iconValue(body.icon), user.id);
   if (body.newPassword != null) {
     const u = q.get('SELECT password_hash FROM users WHERE id = ?', user.id);
     if (!verifyPassword(String(body.currentPassword || ''), u.password_hash)) bad('Current password is incorrect');
@@ -329,7 +340,7 @@ route('PATCH', '/api/auth/me', ({ user, body }) => {
 const requireAdmin = (user) => { if (!user.is_admin) forbidden('Admins only'); };
 route('GET', '/api/admin/users', ({ user }) => {
   requireAdmin(user);
-  return q.all('SELECT id, email, name, color, is_admin, created_at, (SELECT COUNT(*) FROM notes WHERE created_by = users.id) AS notes FROM users ORDER BY created_at').map((u) => ({ ...publicUser(u), createdAt: u.created_at, notes: u.notes }));
+  return q.all('SELECT id, email, name, color, icon, is_admin, created_at, (SELECT COUNT(*) FROM notes WHERE created_by = users.id) AS notes FROM users ORDER BY created_at').map((u) => ({ ...publicUser(u), createdAt: u.created_at, notes: u.notes }));
 });
 route('POST', '/api/admin/users/:uid/password', ({ user, params, body }) => {
   requireAdmin(user);
@@ -366,6 +377,27 @@ route('POST', '/api/admin/backups', ({ user }) => {
   try { backups.run('manual'); } catch (e) { throw new HttpError(507, `The backup failed: ${e.message}`); }
   return backups.status();
 });
+// --- export and import: move everything to another server ---
+const transfer = require('./transfer').createTransfer({ database, dataDir: DATA_DIR, snapshot, backupDir, HttpError });
+const hasUsers = () => !!q.get('SELECT 1 AS x FROM users LIMIT 1');
+route('GET', '/api/admin/export', async ({ res, user }) => {
+  requireAdmin(user);
+  const d = new Date(); const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  try { await transfer.exportTo(res, { ...SECURITY_HEADERS, 'content-type': 'application/gzip', 'cache-control': 'no-store', 'content-disposition': `attachment; filename="studio-notes-export-${day}.tar.gz"` }); } catch (e) {
+    if (!res.headersSent) throw new HttpError(507, `The export failed: ${e.message}`);
+    console.error('Export stopped:', e.message); res.destroy(); // the browser then shows a failed download instead of a broken file
+  }
+  return { stream: true };
+});
+// Open to anyone only while the server is brand new (the same moment anyone could create the first account).
+route('POST', '/api/import', async ({ req, user }) => {
+  const allowed = () => !hasUsers() || !!user?.is_admin;
+  if (!allowed()) forbidden('Only a server admin can import');
+  const done = await transfer.importFrom(req, allowed);
+  for (const set of streams.values()) for (const c of set) c.res.end(); // everyone signs in again
+  streams.clear();
+  return done;
+}, { auth: false, rawBody: true });
 route('GET', '/api/admin/backups/:file', ({ req, res, user, params }) => {
   requireAdmin(user);
   const file = backups.fileFor(params.file) || notFound('That backup no longer exists');
@@ -383,13 +415,13 @@ route('GET', '/api/auth/me', ({ user }) => ({ user: publicUser(user), workspaces
 route('GET', '/api/workspaces', ({ user }) => listWorkspaces(user.id));
 route('POST', '/api/workspaces', ({ user, body }) => {
   const name = str(body.name, 80).trim() || bad('Give the workspace a name');
-  const wsId = q.tx(() => createWorkspace(user.id, name, { icon: str(body.icon, 16) || '👥', col: color(body.color, 'indigo') }));
+  const wsId = q.tx(() => createWorkspace(user.id, name, { icon: iconValue(body.icon) || '👥', col: color(body.color, 'indigo') }));
   return listWorkspaces(user.id).find((w) => w.id === wsId);
 });
 route('PATCH', '/api/workspaces/:ws', ({ user, params, body }) => {
   requireRole(params.ws, user, 'owner');
   if (body.name != null) q.run('UPDATE workspaces SET name = ? WHERE id = ?', str(body.name, 80).trim() || 'Workspace', params.ws);
-  if (body.icon != null) q.run('UPDATE workspaces SET icon = ? WHERE id = ?', str(body.icon, 16), params.ws);
+  if (body.icon != null) q.run('UPDATE workspaces SET icon = ? WHERE id = ?', iconValue(body.icon) || '🎬', params.ws);
   if (body.color != null) q.run('UPDATE workspaces SET color = ? WHERE id = ?', color(body.color), params.ws);
   broadcast(params.ws, { type: 'meta' });
   return { ok: true };
@@ -450,7 +482,7 @@ route('GET', '/api/workspaces/:ws/data', ({ user, params }) => {
   const ws = q.get('SELECT id, name, icon, color, personal, owner_id FROM workspaces WHERE id = ?', params.ws);
   return {
     workspace: { ...ws, role },
-    members: q.all('SELECT u.id, u.name, u.email, u.color, m.role FROM members m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ? ORDER BY m.joined_at', params.ws),
+    members: q.all('SELECT u.id, u.name, u.email, u.color, u.icon, m.role FROM members m JOIN users u ON u.id = m.user_id WHERE m.workspace_id = ? ORDER BY m.joined_at', params.ws),
     folders: q.all('SELECT id, parent_id, name, color, icon, position FROM folders WHERE workspace_id = ? ORDER BY position, created_at', params.ws),
     categories: q.all('SELECT id, name, color, icon, position FROM categories WHERE workspace_id = ? ORDER BY position', params.ws),
     tags: q.all('SELECT id, name, color FROM tags WHERE workspace_id = ? ORDER BY name COLLATE NOCASE', params.ws),
@@ -667,7 +699,7 @@ route('GET', '/api/workspaces/:ws/search', ({ user, params, url }) => {
 // Versions stay with the workspace they were written in, so moving a note into a team doesn't reveal older private drafts.
 route('GET', '/api/notes/:id/history', ({ user, params }) => {
   const { wsId } = loadNote(params.id, user, 'editor');
-  return q.all(`SELECT v.id, v.title, v.word_count, v.reason, v.written_at, u.name, u.color FROM note_versions v LEFT JOIN users u ON u.id = v.user_id
+  return q.all(`SELECT v.id, v.title, v.word_count, v.reason, v.written_at, u.name, u.color, u.icon FROM note_versions v LEFT JOIN users u ON u.id = v.user_id
     WHERE v.note_id = ? AND v.workspace_id = ? ORDER BY v.saved_at DESC, v.rowid DESC`, params.id, wsId);
 });
 const loadVersion = (params, wsId) => q.get('SELECT * FROM note_versions WHERE id = ? AND note_id = ? AND workspace_id = ?', params.vid, params.id, wsId) || notFound('That version no longer exists');
@@ -707,17 +739,17 @@ route('POST', '/api/workspaces/:ws/contents', ({ user, params, body }) => {
 // --- comments ---
 route('GET', '/api/notes/:id/comments', ({ user, params }) => {
   loadNote(params.id, user);
-  return q.all('SELECT c.id, c.body, c.created_at, c.user_id, u.name, u.color FROM comments c LEFT JOIN users u ON u.id = c.user_id WHERE c.note_id = ? ORDER BY c.created_at', params.id);
+  return q.all('SELECT c.id, c.body, c.created_at, c.user_id, u.name, u.color, u.icon FROM comments c LEFT JOIN users u ON u.id = c.user_id WHERE c.note_id = ? ORDER BY c.created_at', params.id);
 });
 route('POST', '/api/notes/:id/comments', ({ user, params, body }) => {
   const { wsId } = loadNote(params.id, user, 'viewer');
   const text = str(body.body, 5000).trim() || bad('Write something first');
   const cid = clientId(body.id) || id();
   const seen = q.get('SELECT id, body, created_at, user_id, note_id FROM comments WHERE id = ?', cid);
-  if (seen) { if (seen.note_id !== params.id || seen.user_id !== user.id) bad('Bad id'); return { ...seen, name: user.name, color: user.color }; }
+  if (seen) { if (seen.note_id !== params.id || seen.user_id !== user.id) bad('Bad id'); return { ...seen, name: user.name, color: user.color, icon: user.icon }; }
   q.run('INSERT INTO comments (id, note_id, user_id, body, created_at) VALUES (?, ?, ?, ?, ?)', cid, params.id, user.id, text, now());
   broadcast(wsId, { type: 'comment', noteId: params.id, by: user.id });
-  return { id: cid, body: text, created_at: now(), user_id: user.id, name: user.name, color: user.color };
+  return { id: cid, body: text, created_at: now(), user_id: user.id, name: user.name, color: user.color, icon: user.icon };
 });
 route('DELETE', '/api/comments/:cid', ({ user, params }) => {
   const c = q.get('SELECT c.user_id, c.note_id, n.workspace_id FROM comments c JOIN notes n ON n.id = c.note_id WHERE c.id = ?', params.cid) || notFound();
@@ -835,7 +867,7 @@ const server = http.createServer(async (req, res) => {
       if (req.method !== 'GET' && req.headers['x-requested-with'] !== 'studio-notes') forbidden('Missing request header');
       const m = p.match(r.re);
       const params = Object.fromEntries(r.keys.map((k, i) => [k, m[i + 1]]));
-      const isUpload = r.re.source.includes('uploads');
+      const isUpload = r.rawBody || r.re.source.includes('uploads');
       const body = ['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method) && !isUpload ? await readJson(req) : {};
       const out = await r.handler({ req, res, user, params, body, url });
       if (out && out.stream) return;
@@ -872,6 +904,7 @@ cleanup();
 setInterval(cleanup, 6 * 3600 * 1000).unref();
 backups.start();
 
+server.requestTimeout = 2 * 3600 * 1000; // large imports on slow connections
 server.listen(PORT, () => console.log(`${APP_NAME} running on http://0.0.0.0:${PORT} (data in ${DATA_DIR})`));
 process.on('SIGTERM', () => server.close(() => process.exit(0)));
 process.on('SIGINT', () => process.exit(0));

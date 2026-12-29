@@ -282,7 +282,7 @@ module.exports = function createMcp({ callRoute, listWorkspaces, oauth, APP_NAME
 
   const tools = {
     async list_workspaces(user) {
-      return listWorkspaces(user.id).map((w) => ({ id: w.id, name: w.name, icon: w.icon, role: w.role, personal: !!w.personal, members: w.member_count, default: undefined }))
+      return listWorkspaces(user.id).map((w) => ({ id: w.id, name: w.name, icon: w.icon.startsWith('data:') ? '(picture)' : w.icon, role: w.role, personal: !!w.personal, members: w.member_count, default: undefined }))
         .map((w, i) => ({ ...w, default: i === 0 ? true : undefined }));
     },
     async get_workspace_setup(user, a) {

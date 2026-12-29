@@ -6,7 +6,7 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 
 const DAY = 864e5;
-const FILE_RE = /^(studio-notes|before-upgrade|manual)-[\w.-]+\.db$/;
+const FILE_RE = /^(studio-notes|before-upgrade|before-import|manual)-[\w.-]+\.db$/;
 
 function backupDir(dataDir) { return process.env.BACKUP_DIR || path.join(dataDir, 'backups'); }
 
@@ -33,7 +33,7 @@ function snapshot(db, dir, prefix) {
   return file;
 }
 
-function createBackups({ db, dataDir }) {
+function createBackups({ database, dataDir }) {
   const dir = backupDir(dataDir);
   const enabled = !/^(0|false|no|off)$/i.test(process.env.BACKUPS || 'true');
   const keep = Math.max(1, Number(process.env.BACKUP_KEEP) || 14);
@@ -43,7 +43,7 @@ function createBackups({ db, dataDir }) {
     let names = []; try { names = fs.readdirSync(dir); } catch { /* no backups yet */ }
     return names.filter((n) => FILE_RE.test(n)).map((name) => {
       const st = fs.statSync(path.join(dir, name));
-      return { name, size: st.size, created_at: Math.round(st.mtimeMs), kind: name.startsWith('studio-notes') ? 'daily' : name.startsWith('manual') ? 'manual' : 'upgrade' };
+      return { name, size: st.size, created_at: Math.round(st.mtimeMs), kind: name.startsWith('studio-notes') ? 'daily' : name.startsWith('manual') ? 'manual' : name.startsWith('before-import') ? 'import' : 'upgrade' };
     }).sort((a, b) => b.created_at - a.created_at);
   }
 
@@ -62,10 +62,10 @@ function createBackups({ db, dataDir }) {
 
   function run(prefix = 'studio-notes') {
     try {
-      const file = snapshot(db, dir, prefix);
+      const file = snapshot(database.db, dir, prefix);
       mirrorUploads();
-      for (const kind of ['daily', 'manual', 'upgrade']) {
-        for (const old of list().filter((b) => b.kind === kind).slice(kind === 'upgrade' ? 5 : keep)) fs.rmSync(path.join(dir, old.name), { force: true });
+      for (const kind of ['daily', 'manual', 'upgrade', 'import']) {
+        for (const old of list().filter((b) => b.kind === kind).slice(kind === 'daily' || kind === 'manual' ? keep : 5)) fs.rmSync(path.join(dir, old.name), { force: true });
       }
       lastError = null;
       return list().find((b) => b.name === file);

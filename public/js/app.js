@@ -1,6 +1,6 @@
-import { h, icon, menu, popover, closePopovers, modal, toast, confirmDialog, promptDialog, colorPicker, emojiPicker, relTime, fmtDay, daysUntil, todayStr, isoDate,
+import { h, icon, menu, popover, closePopovers, modal, toast, confirmDialog, promptDialog, colorPicker, emojiPicker, iconView, relTime, fmtDay, daysUntil, todayStr, isoDate,
   avatar, debounce, PRIORITIES, STATUSES, VIDEO_TYPES, COLORS } from './ui.js';
-import { api, get, post, patch, del, ApiError } from './api.js';
+import { api, get, post, patch, del, ApiError, sendImport } from './api.js';
 import { Editor, toMarkdown, toScript } from './editor.js';
 import { TEMPLATES } from './templates.js';
 import * as OFF from './offline.js';
@@ -217,6 +217,7 @@ async function showAuth() {
       h('button', { class: 'btn btn-primary btn-block btn-lg', type: 'submit' }, mode === 'register' ? (first ? 'Create admin account' : 'Create account') : 'Sign in'),
       canRegister && !first ? h('p', { class: 'auth-switch' }, mode === 'login' ? 'New here? ' : 'Already have an account? ',
         h('a', { href: '#', onclick: (e) => { e.preventDefault(); mode = mode === 'login' ? 'register' : 'login'; draw(); } }, mode === 'login' ? 'Create an account' : 'Sign in')) : null,
+      first ? h('p', { class: 'auth-switch' }, 'Moving from another server? ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); importDialog(true); } }, 'Import your export file')) : null,
       !canRegister ? h('p', { class: 'auth-switch muted' }, 'Sign-ups are closed. Ask the owner for an invite link.') : null,
     );
     form.querySelector('input')?.focus();
@@ -238,7 +239,7 @@ async function showAuth() {
   $app.replaceChildren(h('div', { class: 'auth' },
     h('div', { class: 'auth-card' },
       h('div', { class: 'auth-logo' }, h('img', { src: '/icons/icon.svg', alt: '', width: 48, height: 48 })),
-      h('h1', null, invite ? `Join ${invite.icon} ${invite.name}` : first ? `Welcome to ${S.config.appName}` : S.config.appName),
+      h('h1', null, invite ? ['Join ', iconView(invite.icon), ` ${invite.name}`] : first ? `Welcome to ${S.config.appName}` : S.config.appName),
       h('p', { class: 'muted' }, invite ? `${invite.owner} invited you to collaborate. Sign in or create an account to join.` : first ? 'Create the first account — it becomes the server admin.' : 'Ideas, scripts and your whole video pipeline in one place.'),
       form),
     h('p', { class: 'auth-foot muted' }, 'Self-hosted · your data stays on your server')));
@@ -303,7 +304,7 @@ function renderSidebar() {
   });
 
   const wsBtn = h('button', { class: 'ws-switch', onclick: (e) => workspaceMenu(e.currentTarget) },
-    h('span', { class: `ws-icon c-${ws.color}` }, ws.icon || '🎬'),
+    h('span', { class: `ws-icon c-${ws.color}` }, iconView(ws.icon) || '🎬'),
     h('span', { class: 'ws-name' }, h('b', null, ws.name), h('small', null, ws.personal ? 'Personal' : `${S.ws.members.length} member${S.ws.members.length === 1 ? '' : 's'} · ${ws.role}`)),
     icon('down', 14));
 
@@ -933,7 +934,7 @@ async function openNote(id, page) {
     const send = async () => { const body = input.value.trim(); if (!body) return; input.value = ''; await OFF.addComment(id, body, S.user); loadComments(); };
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send(); });
     commentsBox.replaceChildren(h('h3', null, icon('comment', 16), 'Comments', list.length ? h('span', { class: 'count' }, list.length) : null),
-      ...list.map((c) => h('div', { class: 'comment' }, avatar({ name: c.name || 'Deleted user', color: c.color }, 28),
+      ...list.map((c) => h('div', { class: 'comment' }, avatar({ name: c.name || 'Deleted user', color: c.color, icon: c.icon }, 28),
         h('div', { class: 'comment-body' }, h('div', { class: 'comment-meta' }, h('b', null, c.name || 'Deleted user'), h('span', { class: 'muted' }, c.waiting ? 'waiting to be sent' : relTime(c.created_at)),
           c.waiting ? null : c.user_id === S.user.id || S.ws.workspace.role === 'owner' ? h('button', { class: 'icon-btn sm', 'aria-label': 'Delete comment', onclick: async () => { await del(`/comments/${c.id}`); loadComments(); } }, icon('x', 13)) : null),
         h('p', null, c.body)))),
@@ -1020,6 +1021,25 @@ async function openNote(id, page) {
   if (OFF.pendingFor(id)?.clash) showConflict(OFF.pendingFor(id).clash);
   requestAnimationFrame(fit);
   if (isNew) title.focus();
+}
+
+// ---------------- import ----------------
+function importDialog(fresh = false) {
+  const input = h('input', { type: 'file', class: 'icon-file', accept: '.gz,.tgz,.db,application/gzip,application/x-gzip,application/octet-stream' });
+  const state = h('p', { class: 'muted' }, 'Choose a studio-notes-export file. A daily backup (.db) works too, but it has no pictures in it.');
+  const pick = h('button', { class: 'btn btn-primary', onclick: () => input.click() }, icon('install', 15), 'Choose file');
+  input.addEventListener('change', async () => {
+    const file = input.files[0]; if (!file) return;
+    if (!fresh && !await confirmDialog(`This replaces every note, account and workspace on this server with the ones in “${file.name}”. A copy of what is here now is saved in Backups first.`, { title: 'Replace everything?', confirm: 'Replace everything' })) { input.value = ''; return; }
+    pick.disabled = true;
+    try {
+      const r = await sendImport(file, (p) => { state.textContent = p < 100 ? `Uploading ${p}%…` : 'Checking and importing… please keep this page open.'; });
+      if (S.user) await OFF.forget(); // the copy on this device belongs to the old notes
+      state.textContent = `Done: ${r.notes} notes, ${r.pictures} pictures, ${r.users} ${r.users === 1 ? 'person' : 'people'}. Sign in with the email and password you used on the old server.`;
+      pick.replaceWith(h('button', { class: 'btn btn-primary', onclick: () => { location.href = '/'; } }, 'Go to sign in'));
+    } catch (e) { state.textContent = e.message; state.className = 'danger-text'; pick.disabled = false; input.value = ''; }
+  });
+  modal({ title: 'Import', body: h('div', { class: 'stack' }, state, input, h('div', null, pick)) });
 }
 
 // ---------------- version history ----------------
@@ -1146,6 +1166,9 @@ function openSettings(tab = 'profile') {
       const nw = h('input', { class: 'input', type: 'password', placeholder: 'New password (8+ characters)', autocomplete: 'new-password' });
       el.append(h('h3', null, 'Profile'),
         row('Name', h('div', { class: 'inline' }, name, h('button', { class: 'btn btn-sm', onclick: async () => { const r = await patch('/auth/me', { name: name.value }); S.user = r.user; toast('Saved'); renderSidebar(); } }, 'Save'))),
+        row('Your icon', h('div', { class: 'inline' }, avatar(S.user, 40), h('button', { class: 'btn btn-sm', onclick: (e) => emojiPicker(e.currentTarget, async (v) => {
+          try { const r = await patch('/auth/me', { icon: v }); S.user = r.user; await loadWorkspace(); renderSidebar(); show('profile'); toast(v ? 'Icon saved' : 'Icon removed'); } catch (ex) { toast(ex.message, { type: 'error' }); }
+        }, { allowNone: !!S.user.icon, picture: 'cover' }) }, S.user.icon ? 'Change icon' : 'Choose icon')), 'An emoji or your own picture. People in your workspaces see it.'),
         row('Avatar colour', h('div', { class: 'color-grid inline-grid' }, COLORS.map((c) => h('button', { class: `swatch c-${c} ${S.user.color === c ? 'on' : ''}`, 'aria-label': c, onclick: async () => { const r = await patch('/auth/me', { color: c }); S.user = r.user; show('profile'); renderSidebar(); } })))),
         row('Email', h('span', { class: 'muted' }, S.user.email)),
         h('h3', null, 'Change password'), h('div', { class: 'stack' }, cur, nw, h('button', { class: 'btn btn-sm', onclick: async () => { try { await patch('/auth/me', { currentPassword: cur.value, newPassword: nw.value }); cur.value = nw.value = ''; toast('Password changed'); } catch (e) { toast(e.message, { type: 'error' }); } } }, 'Update password')),
@@ -1168,7 +1191,7 @@ function openSettings(tab = 'profile') {
       el.append(h('h3', null, 'Workspace'),
         row('Name', h('div', { class: 'inline' }, name, isOwner ? h('button', { class: 'btn btn-sm', onclick: async () => { await patch(`/workspaces/${S.wsId}`, { name: name.value }); await loadWorkspace(); renderSidebar(); toast('Saved'); } }, 'Save') : null)),
         row('Icon & colour', h('div', { class: 'inline' },
-          h('button', { class: 'btn', disabled: !isOwner, onclick: (e) => emojiPicker(e.currentTarget, async (em) => { await patch(`/workspaces/${S.wsId}`, { icon: em || '🎬' }); await loadWorkspace(); renderSidebar(); show('workspace'); }, { allowNone: false }) }, ws.icon),
+          h('button', { class: 'btn', disabled: !isOwner, onclick: (e) => emojiPicker(e.currentTarget, async (em) => { await patch(`/workspaces/${S.wsId}`, { icon: em || '🎬' }); await loadWorkspace(); renderSidebar(); show('workspace'); }, { allowNone: false, picture: 'contain' }) }, iconView(ws.icon), 'Change icon'),
           h('button', { class: `btn swatch-btn c-${ws.color}`, disabled: !isOwner, onclick: (e) => colorPicker(e.currentTarget, ws.color, async (c) => { await patch(`/workspaces/${S.wsId}`, { color: c }); await loadWorkspace(); renderSidebar(); show('workspace'); }) }, h('span', { class: 'dot' }), 'Colour'))),
         row('Your role', h('span', { class: 'chip c-blue' }, ws.role)),
         !isOwner ? h('p', { class: 'muted small' }, 'Only owners can change workspace settings.') : null,
@@ -1246,7 +1269,11 @@ function openSettings(tab = 'profile') {
           h('div', { class: 'inline' }, h('span', null, last ? `Last backup: ${relTime(last.created_at)}` : 'No backup yet. The first one is made shortly after the server starts.'),
             h('button', { class: 'btn btn-sm', onclick: async (e) => { e.currentTarget.disabled = true; try { drawBackups(await post('/admin/backups')); toast('Backup saved'); } catch (ex) { toast(ex.message, { type: 'error' }); drawBackups(await get('/admin/backups')); } } }, 'Back up now')),
           b.backups.length ? h('div', { class: 'backup-list' }, b.backups.map((x) => h('a', { href: `/api/admin/backups/${x.name}`, download: x.name }, icon('download', 14), h('span', null, x.name), h('small', { class: 'muted' }, size(x.size))))) : null,
-          h('p', { class: 'muted small' }, 'Downloads contain every note and account on this server, so store them somewhere private. The README explains how to restore one.'));
+          h('h3', null, 'Move to another server'),
+          h('p', { class: 'muted small' }, 'Export saves everything in one file: notes, pictures, accounts and workspaces. Import it on the new server, on its first screen or here.'),
+          h('div', { class: 'inline start' }, h('a', { class: 'btn btn-sm', href: '/api/admin/export', download: '' }, icon('download', 14), 'Export everything'),
+            h('button', { class: 'btn btn-sm btn-ghost', onclick: () => importDialog() }, icon('install', 14), 'Import…')),
+          h('p', { class: 'muted small' }, 'These files contain every note and account on this server, so store them somewhere private.'));
       };
       el.append(box); drawBackups(await get('/admin/backups'));
       el.append(h('h3', null, 'Users on this server'), h('p', { class: 'muted small' }, 'Sign-ups are ' + (S.config.allowRegistration ? 'open (set ALLOW_REGISTRATION=false to close them; invite links still work).' : 'closed. People can still join with an invite link.')));

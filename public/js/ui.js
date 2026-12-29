@@ -245,7 +245,7 @@ export function menu(anchor, items, opts = {}) {
         onclick: (e) => { e.stopPropagation(); if (!it.keepOpen) pop.close(); it.onClick?.(e); },
       },
       it.color ? h('span', { class: `dot c-${it.color}` }) : null,
-      it.emoji ? h('span', { class: 'menu-emoji' }, it.emoji) : null,
+      it.emoji ? h('span', { class: 'menu-emoji' }, iconView(it.emoji)) : null,
       it.icon ? icon(it.icon, 16, it.iconColor ? `c-${it.iconColor} tint` : '') : null,
       h('span', { class: 'menu-label' }, it.label),
       it.hint ? h('span', { class: 'menu-hint' }, it.hint) : null,
@@ -320,11 +320,38 @@ export function colorPicker(anchor, current, onPick) {
   const p = popover(anchor, h('div', null, h('div', { class: 'menu-title' }, 'Colour'), grid), { keepOthers: true });
   return p;
 }
-export function emojiPicker(anchor, onPick, { allowNone = true } = {}) {
+// An icon is an emoji or a small picture.
+export const isPicture = (v) => String(v || '').startsWith('data:image/');
+export function iconView(v) { return isPicture(v) ? h('img', { class: 'icon-pic', src: v, alt: '' }) : v; }
+// Shrinks a chosen picture to a small square. "cover" fills it (faces), "contain" shows all of it (logos).
+async function makeIcon(file, fit) {
+  const img = new Image(); const url = URL.createObjectURL(file);
+  try {
+    await new Promise((res, rej) => { img.onload = res; img.onerror = () => rej(new Error('That file could not be opened as a picture')); img.src = url; });
+    const size = 128; const c = document.createElement('canvas'); c.width = c.height = size; const g = c.getContext('2d');
+    const iw = img.naturalWidth || size; const ih = img.naturalHeight || size;
+    const k = fit === 'cover' ? Math.max(size / iw, size / ih) : Math.min(size / iw, size / ih);
+    g.imageSmoothingQuality = 'high'; g.drawImage(img, (size - iw * k) / 2, (size - ih * k) / 2, iw * k, ih * k);
+    let out = c.toDataURL('image/webp', 0.9); // browsers that can't write WebP give a PNG here
+    if (out.length > 60000) { g.globalCompositeOperation = 'destination-over'; g.fillStyle = '#fff'; g.fillRect(0, 0, size, size); out = c.toDataURL('image/jpeg', 0.85); }
+    return out;
+  } finally { URL.revokeObjectURL(url); }
+}
+function choosePicture(fit, onPick) {
+  const input = h('input', { type: 'file', accept: 'image/*', class: 'icon-file' });
+  input.addEventListener('change', async () => {
+    const file = input.files[0]; input.remove(); if (!file) return;
+    try { await onPick(await makeIcon(file, fit)); } catch (e) { toast(e.message, { type: 'error' }); }
+  });
+  input.addEventListener('cancel', () => input.remove());
+  document.body.append(input); input.click();
+}
+export function emojiPicker(anchor, onPick, { allowNone = true, picture = null } = {}) {
   const input = h('input', { class: 'menu-search', placeholder: 'Type or paste any emoji…', maxLength: 8 });
   const grid = h('div', { class: 'emoji-grid' }, EMOJIS.map((e) => h('button', { class: 'emoji-btn', onclick: () => { p.close(); onPick(e); } }, e)));
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && input.value.trim()) { p.close(); onPick(input.value.trim()); } });
   const p = popover(anchor, h('div', { class: 'emoji-pop' }, input, grid,
+    picture ? h('button', { class: 'btn btn-sm btn-block', onclick: () => { p.close(); choosePicture(picture, onPick); } }, icon('image', 15), 'Use your own picture') : null,
     allowNone ? h('button', { class: 'btn btn-ghost btn-sm btn-block', onclick: () => { p.close(); onPick(''); } }, 'Remove icon') : null), { keepOthers: true });
   return p;
 }
@@ -352,6 +379,7 @@ export function daysUntil(s) { if (!s) return null; const [y, m, d] = s.split('-
 export function initials(name) { return String(name || '?').split(/\s+/).map((p) => p[0]).slice(0, 2).join('').toUpperCase(); }
 export function avatar(user, size = 22) {
   if (!user) return null;
+  if (user.icon) return h('span', { class: `avatar has-icon c-${user.color || 'gray'}`, title: user.name, style: { width: size + 'px', height: size + 'px', fontSize: Math.round(size * 0.58) + 'px' } }, iconView(user.icon));
   return h('span', { class: `avatar c-${user.color || 'gray'}`, title: user.name, style: { width: size + 'px', height: size + 'px', fontSize: Math.round(size * 0.42) + 'px' } }, initials(user.name));
 }
 export function debounce(fn, ms) { let t; const d = (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; d.flush = (...a) => { clearTimeout(t); fn(...a); }; d.cancel = () => clearTimeout(t); return d; }
