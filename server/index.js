@@ -829,6 +829,17 @@ const SECURITY_HEADERS = {
   'content-security-policy': "default-src 'self'; img-src 'self' data: blob: https: http:; media-src 'self' blob:; frame-src https://www.youtube-nocookie.com https://www.youtube.com https://player.vimeo.com; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'",
 };
 
+// The app's code is served from an address that changes whenever the code does (/v/<build>/js/app.js), so neither a
+// browser nor a proxy such as Cloudflare can keep showing an old version, whatever its cache settings are.
+const CODE = ['css', 'js'].flatMap((dir) => fs.readdirSync(path.join(PUBLIC_DIR, dir)).sort().map((f) => `/${dir}/${f}`));
+const BUILD = `${VERSION}-${CODE.reduce((h, f) => h.update(f).update(fs.readFileSync(path.join(PUBLIC_DIR, f))), crypto.createHash('sha256')).digest('hex').slice(0, 8)}`;
+const INDEX = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8').replace(/"\/(js|css)\//g, `"/v/${BUILD}/$1/`);
+const WORKER = fs.readFileSync(path.join(PUBLIC_DIR, 'sw.js'), 'utf8').replace("'__BUILD__'", JSON.stringify(BUILD)).replace("'__CODE__'", JSON.stringify(CODE.filter((f) => /\.(js|css)$/.test(f))));
+function serveText(req, res, type, body, extraHeaders = {}) {
+  res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': type, 'cache-control': 'no-store', 'content-length': Buffer.byteLength(body), ...extraHeaders });
+  res.end(req.method === 'HEAD' ? undefined : body);
+}
+
 function serveFile(req, res, file, extraHeaders = {}) {
   fs.stat(file, (err, st) => {
     if (err || !st.isFile()) { res.writeHead(404); res.end('Not found'); return; }
@@ -878,13 +889,16 @@ const server = http.createServer(async (req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); res.end(); return; }
     if (p.startsWith('/uploads/')) return serveUpload(req, res, currentUser(req), p.slice(9));
     if (p === '/healthz') { res.writeHead(200); res.end('ok'); return; }
+    if (p === '/sw.js') return serveText(req, res, MIME['.js'], WORKER, { 'service-worker-allowed': '/' });
+    const code = p.match(/^\/v\/([\w.-]+)(\/(?:js|css)\/[\w.-]+)$/);
+    if (code) return serveFile(req, res, path.join(PUBLIC_DIR, code[2]), { 'cache-control': code[1] === BUILD ? 'public, max-age=31536000, immutable' : 'no-store' });
     const file = path.normalize(path.join(PUBLIC_DIR, p));
     if (!file.startsWith(PUBLIC_DIR)) { res.writeHead(400); res.end(); return; }
-    if (p !== '/' && fs.existsSync(file) && fs.statSync(file).isFile()) {
-      return serveFile(req, res, file, p === '/sw.js' ? { 'service-worker-allowed': '/' } : {});
+    if (p !== '/' && p !== '/index.html' && fs.existsSync(file) && fs.statSync(file).isFile()) {
+      return serveFile(req, res, file);
     }
     // Single-page app: every other path renders the app shell.
-    return serveFile(req, res, path.join(PUBLIC_DIR, 'index.html'));
+    return serveText(req, res, MIME['.html'], INDEX);
   } catch (e) {
     const status = e.status || 500;
     if (status === 500) console.error(e);

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.1 (29 December 2026)
+
+- **Fixed:** behind Cloudflare, the old version could keep showing for hours after an update. New versions now appear the first time you open the app.
+
 ## 1.3.0 (29 December 2026)
 
 - **Export and import.** Settings → Server admin → *Export everything* saves notes, pictures, accounts and workspaces in one file. Import it on another server, on its first screen or in the same place in Settings. Before replacing existing notes, a copy is saved in Backups.

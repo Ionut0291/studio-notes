@@ -1,12 +1,15 @@
 // Service worker: caches the app shell so the installed app opens instantly and offline.
 // API calls always go to the network. The app itself keeps a copy of your notes for offline use (js/offline.js).
-const VERSION = 'studio-notes-v4';
+// The server fills in the build and the list of code files when it sends this file.
+const BUILD = '__BUILD__';
+const CODE = '__CODE__';
+const VERSION = `studio-notes-${BUILD}`;
 const MEDIA = 'sn-media'; // pictures in notes, removed when you sign out
-const SHELL = ['/', '/css/app.css', '/js/app.js', '/js/ui.js', '/js/api.js', '/js/editor.js', '/js/templates.js', '/js/offline.js',
-  '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png', '/icons/icon-512.png'];
+const SHELL = ['/', ...CODE.map((f) => `/v/${BUILD}${f}`), '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  // "reload" skips the browser's own cache, so old files can't end up in the new version.
+  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== VERSION && k !== MEDIA).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
@@ -26,7 +29,7 @@ self.addEventListener('fetch', (e) => {
   // Opening the app: network first. Use the saved copy when there is no answer, or none within 4 seconds (weak signal).
   if (e.request.mode === 'navigate') {
     e.respondWith((async () => {
-      const saved = await caches.match('/');
+      const saved = await (await caches.open(VERSION)).match('/');
       if (!saved) return fetch(e.request);
       const slow = new Promise((resolve) => { setTimeout(() => resolve(saved), 4000); });
       const net = fetch(e.request).then((res) => (res.status >= 500 ? saved : res), () => saved);
@@ -34,10 +37,15 @@ self.addEventListener('fetch', (e) => {
     })());
     return;
   }
-  // Static assets: stale-while-revalidate.
+  // Code: its address changes with every build, so a saved copy is always the right one.
+  if (url.pathname.startsWith('/v/')) {
+    e.respondWith(caches.open(VERSION).then(async (c) => (await c.match(url.pathname)) || fetch(e.request)));
+    return;
+  }
+  // Icons and the like: show the saved one, and check for a newer one in the background.
   e.respondWith(caches.open(VERSION).then(async (cache) => {
     const cached = await cache.match(e.request);
-    const fresh = fetch(e.request).then((res) => { if (res.ok) cache.put(e.request, res.clone()); return res; }).catch(() => cached);
+    const fresh = fetch(e.request, { cache: 'no-cache' }).then((res) => { if (res.ok) cache.put(e.request, res.clone()); return res; }).catch(() => cached);
     return cached || fresh;
   }));
 });

@@ -1298,7 +1298,7 @@ async function installApp() {
   S.installEvt = null; renderSidebar();
 }
 function registerSW() {
-  if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('/sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {});
 }
 
 addEventListener('error', (e) => { if (e.error instanceof ApiError) toast(e.error.message, { type: 'error' }); });
