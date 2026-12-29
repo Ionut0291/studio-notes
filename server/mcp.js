@@ -362,7 +362,7 @@ module.exports = function createMcp({ callRoute, listWorkspaces, oauth, APP_NAME
         } else if (a.append) {
           body.content = [...note.content, ...mdToBlocks(a.append)];
         }
-        if (body.content) body.baseVersion = note.version;
+        if (body.content) { body.baseVersion = note.version; body.keepVersion = true; }
         if (!Object.keys(body).length) fail('Nothing to change. Give at least one field to update.');
         try {
           const n = await callRoute('PATCH', `/api/notes/${note.id}`, user, body);

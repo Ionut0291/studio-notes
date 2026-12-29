@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
+const { snapshot, backupDir } = require('./backup');
 
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -149,11 +150,40 @@ const MIGRATIONS = [
   );
   CREATE INDEX oauth_tokens_user ON oauth_tokens(user_id);
   `,
+  // 3: version history, and pictures that follow a note to another workspace. Only adds things.
+  `
+  ALTER TABLE notes ADD COLUMN content_at INTEGER;
+  ALTER TABLE notes ADD COLUMN content_by TEXT;
+  UPDATE notes SET content_at = updated_at, content_by = updated_by;
+  CREATE TABLE note_versions (
+    id TEXT PRIMARY KEY,
+    note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+    workspace_id TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL,
+    word_count INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL DEFAULT '',
+    user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    written_at INTEGER NOT NULL,
+    saved_at INTEGER NOT NULL
+  );
+  CREATE INDEX note_versions_note ON note_versions(note_id, saved_at);
+  CREATE TABLE upload_shares (
+    upload_id TEXT NOT NULL REFERENCES uploads(id) ON DELETE CASCADE,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    PRIMARY KEY (upload_id, workspace_id)
+  );
+  `,
 ];
 
 db.exec('CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL)');
 let current = db.prepare('SELECT v FROM schema_version').get();
 if (!current) { db.prepare('INSERT INTO schema_version (v) VALUES (0)').run(); current = { v: 0 }; }
+// Before upgrading an existing database, keep a copy of it exactly as it was.
+if (current.v > 0 && current.v < MIGRATIONS.length) {
+  try { console.log('Upgrading the database. Copy of the old one:', snapshot(db, backupDir(DATA_DIR), `before-upgrade-v${current.v}`)); }
+  catch (e) { console.error('Could not save a copy before upgrading:', e.message); }
+}
 for (let i = current.v; i < MIGRATIONS.length; i++) {
   db.exec('BEGIN');
   try {

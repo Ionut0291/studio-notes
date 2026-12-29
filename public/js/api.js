@@ -1,18 +1,24 @@
 // Thin JSON client for the server API.
 export class ApiError extends Error { constructor(status, msg, data) { super(msg); this.status = status; this.data = data; } }
 
-export async function api(path, { method = 'GET', body, raw, headers = {}, keepalive } = {}) {
-  let res;
+export async function api(path, { method = 'GET', body, raw, headers = {}, keepalive, timeout = method === 'GET' ? 15000 : 45000 } = {}) {
+  let res; let data;
+  const stop = new AbortController();
+  const timer = raw ? null : setTimeout(() => stop.abort(), timeout); // uploads may take as long as they need
   try {
     res = await fetch('/api' + path, {
-      method, keepalive, credentials: 'same-origin',
+      method, keepalive, credentials: 'same-origin', signal: stop.signal,
       headers: { 'x-requested-with': 'studio-notes', ...(body !== undefined && !raw ? { 'content-type': 'application/json' } : {}), ...headers },
       body: raw ?? (body !== undefined ? JSON.stringify(body) : undefined),
     });
+    const text = await res.text();
+    try { data = JSON.parse(text); } catch { data = null; }
   } catch {
     throw new ApiError(0, 'You appear to be offline');
-  }
-  const data = await res.json().catch(() => ({}));
+  } finally { clearTimeout(timer); }
+  // A sign-in or error page from a proxy in front of the server, not an answer from Studio Notes.
+  if (res.ok && data === null) throw new ApiError(0, 'The server could not be reached');
+  data ||= {};
   if (!res.ok) {
     if (res.status === 401 && path !== '/auth/login') window.dispatchEvent(new CustomEvent('auth-expired'));
     throw new ApiError(res.status, data.error || `Request failed (${res.status})`, data);

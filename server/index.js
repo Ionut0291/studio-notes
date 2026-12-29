@@ -3,7 +3,8 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { q, DATA_DIR } = require('./db');
+const { db, q, DATA_DIR } = require('./db');
+const backups = require('./backup').createBackups({ db, dataDir: DATA_DIR });
 const { getPreview } = require('./preview');
 
 const PORT = Number(process.env.PORT || 3000);
@@ -13,6 +14,7 @@ const ALLOW_REGISTRATION = !/^(0|false|no)$/i.test(process.env.ALLOW_REGISTRATIO
 const UPLOAD_LIMIT = Number(process.env.UPLOAD_LIMIT_MB || 25) * 1024 * 1024;
 const SESSION_DAYS = Number(process.env.SESSION_DAYS || 30);
 const APP_NAME = process.env.APP_NAME || 'Studio Notes';
+const VERSION = require('../package.json').version;
 
 const COLORS = ['gray', 'brown', 'red', 'orange', 'amber', 'green', 'teal', 'blue', 'indigo', 'purple', 'pink'];
 const STATUSES = ['idea', 'research', 'scripting', 'filming', 'editing', 'scheduled', 'published'];
@@ -203,6 +205,44 @@ function belongs(table, rowId, wsId) {
   return rowId;
 }
 
+// ---------- version history ----------
+const HISTORY_GAP = 10 * 60 * 1000; // while one person keeps typing, keep one version per 10 minutes
+const HISTORY_KEEP = 100; // per note
+function keepVersion(noteId, { reason = '', user = null, title, content, words } = {}) {
+  const n = q.get('SELECT workspace_id, title, content, plain_text, cover, word_count, content_at, content_by, updated_at FROM notes WHERE id = ?', noteId);
+  const text = content ?? n.content;
+  if (content === undefined && !n.plain_text && !n.cover) return null; // nothing written yet
+  const last = q.get('SELECT id, content FROM note_versions WHERE note_id = ? AND workspace_id = ? ORDER BY saved_at DESC, rowid DESC LIMIT 1', noteId, n.workspace_id);
+  if (last && last.content === text) return last.id;
+  const vid = id();
+  q.run('INSERT INTO note_versions (id, note_id, workspace_id, title, content, word_count, reason, user_id, written_at, saved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    vid, noteId, n.workspace_id, title ?? n.title, text, words ?? n.word_count, reason,
+    content === undefined ? (q.get('SELECT id FROM users WHERE id = ?', n.content_by || '')?.id ?? null) : user, content === undefined ? (n.content_at || n.updated_at) : now(), now());
+  q.run('DELETE FROM note_versions WHERE note_id = ? AND id NOT IN (SELECT id FROM note_versions WHERE note_id = ? ORDER BY saved_at DESC, rowid DESC LIMIT ?)', noteId, noteId, HISTORY_KEEP);
+  return vid;
+}
+// Called just before a note's text is replaced: decides whether the old text deserves its own entry.
+function keepVersionIfDue(noteId, userId, next, always) {
+  const n = q.get('SELECT content_by, word_count FROM notes WHERE id = ?', noteId);
+  const last = q.get('SELECT MAX(saved_at) AS t FROM note_versions WHERE note_id = ?', noteId).t || 0;
+  const bigCut = n.word_count >= 20 && next.words < n.word_count / 2;
+  if (always || bigCut || n.content_by !== userId || now() - last >= HISTORY_GAP) keepVersion(noteId);
+}
+
+// Pictures belong to a workspace. When a note moves or is copied elsewhere, its pictures must open there too.
+function shareUploads(content, wsId, user) {
+  for (const fid of new Set([...String(content).matchAll(/\/uploads\/([\w.-]+)/g)].map((m) => m[1]))) {
+    const up = q.get('SELECT workspace_id FROM uploads WHERE id = ?', fid);
+    if (up && up.workspace_id !== wsId && canSeeUpload(fid, up.workspace_id, user.id)) q.run('INSERT OR IGNORE INTO upload_shares (upload_id, workspace_id) VALUES (?, ?)', fid, wsId);
+  }
+}
+function canSeeUpload(fid, homeWs, userId) {
+  return !!roleIn(homeWs, userId) || !!q.get('SELECT 1 AS x FROM upload_shares s JOIN members m ON m.workspace_id = s.workspace_id AND m.user_id = ? WHERE s.upload_id = ? LIMIT 1', userId, fid);
+}
+
+// Apps create ids themselves, so a note made offline can be sent twice without becoming two notes.
+const clientId = (v) => { if (v == null) return null; if (!/^[\w-]{12}$/.test(String(v))) bad('Bad id'); return String(v); };
+
 function welcomeContent() {
   const b = (type, text, extra = {}) => ({ id: id(6), type, text, ...extra });
   return [
@@ -229,7 +269,7 @@ const route = (method, pattern, handler, opts = {}) => {
   routes.push({ method, re, keys, handler, auth: opts.auth !== false });
 };
 
-route('GET', '/api/config', ({ user }) => ({ appName: APP_NAME, allowRegistration: ALLOW_REGISTRATION, hasUsers: !!q.get('SELECT 1 AS x FROM users LIMIT 1'), user: publicUser(user) }), { auth: false });
+route('GET', '/api/config', ({ user }) => ({ appName: APP_NAME, version: VERSION, allowRegistration: ALLOW_REGISTRATION, hasUsers: !!q.get('SELECT 1 AS x FROM users LIMIT 1'), user: publicUser(user) }), { auth: false });
 
 route('POST', '/api/auth/register', async ({ req, body }) => {
   rateLimit('reg:' + clientIp(req), 20);
@@ -318,6 +358,19 @@ route('DELETE', '/api/admin/users/:uid', ({ user, params }) => {
     q.run('DELETE FROM users WHERE id = ?', params.uid);
   });
   return { ok: true };
+});
+
+route('GET', '/api/admin/backups', ({ user }) => { requireAdmin(user); return backups.status(); });
+route('POST', '/api/admin/backups', ({ user }) => {
+  requireAdmin(user);
+  try { backups.run('manual'); } catch (e) { throw new HttpError(507, `The backup failed: ${e.message}`); }
+  return backups.status();
+});
+route('GET', '/api/admin/backups/:file', ({ req, res, user, params }) => {
+  requireAdmin(user);
+  const file = backups.fileFor(params.file) || notFound('That backup no longer exists');
+  serveFile(req, res, file, { 'content-type': 'application/vnd.sqlite3', 'cache-control': 'no-store', 'content-disposition': `attachment; filename="${params.file}"` });
+  return { stream: true };
 });
 
 // --- workspaces ---
@@ -451,18 +504,23 @@ crudFor('tags', 'tag', { name: (v) => name(v).replace(/^#/, ''), color: (v) => c
 // --- notes ---
 route('POST', '/api/workspaces/:ws/notes', ({ user, params, body }) => {
   requireRole(params.ws, user, 'editor');
-  const noteId = id();
+  const noteId = clientId(body.id) || id();
+  const existing = q.get('SELECT workspace_id, created_by FROM notes WHERE id = ?', noteId);
+  if (existing) {
+    if (existing.workspace_id === params.ws && existing.created_by === user.id) return { ...noteSummary(noteId), alreadyExisted: true }; // already received
+    throw new HttpError(409, 'A note with that id already exists');
+  }
   const blocks = Array.isArray(body.content) ? body.content : [];
   const d = derive(blocks);
   q.tx(() => {
     q.run(`INSERT INTO notes (id, workspace_id, folder_id, category_id, title, icon, color, content, plain_text, word_count, todo_done, todo_total, cover,
-      priority, status, video_type, publish_date, due_date, assignee_id, created_by, updated_by, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      priority, status, video_type, publish_date, due_date, assignee_id, created_by, updated_by, created_at, updated_at, content_at, content_by, pinned, archived)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     noteId, params.ws, belongs('folders', body.folder_id, params.ws), belongs('categories', body.category_id, params.ws),
     str(body.title, 300), str(body.icon, 16), body.color ? color(body.color) : '', JSON.stringify(blocks), d.plain, d.words, d.done, d.total, d.cover,
     Math.max(0, Math.min(4, Number(body.priority) || 0)), STATUSES.includes(body.status) ? body.status : null,
     VIDEO_TYPES.includes(body.video_type) ? body.video_type : null, dateStr(body.publish_date), dateStr(body.due_date),
-    body.assignee_id && roleIn(params.ws, body.assignee_id) ? body.assignee_id : null, user.id, user.id, now(), now());
+    body.assignee_id && roleIn(params.ws, body.assignee_id) ? body.assignee_id : null, user.id, user.id, now(), now(), now(), user.id, body.pinned ? 1 : 0, body.archived ? 1 : 0);
     for (const t of Array.isArray(body.tags) ? body.tags : []) { belongs('tags', t, params.ws); q.run('INSERT OR IGNORE INTO note_tags (note_id, tag_id) VALUES (?, ?)', noteId, t); }
   });
   const s = noteSummary(noteId);
@@ -478,9 +536,9 @@ route('GET', '/api/notes/:id', ({ user, params }) => {
   return s;
 });
 
-route('PATCH', '/api/notes/:id', ({ user, params, body }) => {
+route('PATCH', '/api/notes/:id', async ({ user, params, body }) => {
   const { wsId } = loadNote(params.id, user, 'editor');
-  const cur = q.get('SELECT version, updated_by FROM notes WHERE id = ?', params.id);
+  const cur = q.get('SELECT version, content, content_by, updated_by FROM notes WHERE id = ?', params.id);
   const sets = []; const vals = [];
   const set = (col, v) => { sets.push(`${col} = ?`); vals.push(v); };
   let targetWs = wsId;
@@ -504,24 +562,31 @@ route('PATCH', '/api/notes/:id', ({ user, params, body }) => {
   if (body.due_date !== undefined) set('due_date', dateStr(body.due_date));
   if (body.pinned !== undefined) set('pinned', body.pinned ? 1 : 0);
   if (body.archived !== undefined) set('archived', body.archived ? 1 : 0);
-  let version = cur.version;
+  let next = null; let conflictCopy = null;
   if (body.content !== undefined) {
     if (!Array.isArray(body.content)) bad('Content must be a list of blocks');
-    if (body.baseVersion != null && Number(body.baseVersion) !== cur.version && !body.force) {
-      const by = q.get('SELECT name FROM users WHERE id = ?', cur.updated_by);
-      throw Object.assign(new HttpError(409, `${by?.name || 'Someone'} changed this note while you were editing`), { extra: { version: cur.version } });
+    const text = JSON.stringify(body.content);
+    // Same text as we already have (for example a save that is sent again after a lost connection): nothing to do.
+    if (text !== cur.content) {
+      if (body.baseVersion != null && Number(body.baseVersion) !== cur.version && !body.force) {
+        const by = q.get('SELECT name FROM users WHERE id = ?', cur.content_by || cur.updated_by);
+        if (body.onConflict !== 'copy') throw Object.assign(new HttpError(409, `${by?.name || 'Someone'} changed this note while you were editing`), { extra: { version: cur.version } });
+        conflictCopy = { id: clientId(body.copyId) || id(), blocks: body.content, by: by?.name || 'someone' };
+      } else next = { ...derive(body.content), text };
     }
-    const d = derive(body.content);
-    version = cur.version + 1;
-    set('content', JSON.stringify(body.content)); set('plain_text', d.plain); set('word_count', d.words);
-    set('todo_done', d.done); set('todo_total', d.total); set('cover', d.cover); set('version', version);
+  }
+  if (next) {
+    set('content', next.text); set('plain_text', next.plain); set('word_count', next.words);
+    set('todo_done', next.done); set('todo_total', next.total); set('cover', next.cover); set('version', cur.version + 1);
+    set('content_at', now()); set('content_by', user.id);
   }
   q.tx(() => {
+    if (next) keepVersionIfDue(params.id, user.id, next, !!(body.force || body.keepVersion));
     if (sets.length) {
       set('updated_at', now()); set('updated_by', user.id);
       q.run(`UPDATE notes SET ${sets.join(', ')} WHERE id = ?`, ...vals, params.id);
     }
-    if (targetWs !== wsId) q.run('DELETE FROM note_tags WHERE note_id = ?', params.id);
+    if (targetWs !== wsId) { q.run('DELETE FROM note_tags WHERE note_id = ?', params.id); shareUploads(next?.text ?? cur.content, targetWs, user); }
     else if (Array.isArray(body.tags)) {
       q.run('DELETE FROM note_tags WHERE note_id = ?', params.id);
       for (const t of body.tags) { belongs('tags', t, wsId); q.run('INSERT OR IGNORE INTO note_tags (note_id, tag_id) VALUES (?, ?)', params.id, t); }
@@ -530,7 +595,15 @@ route('PATCH', '/api/notes/:id', ({ user, params, body }) => {
   });
   const s = noteSummary(params.id);
   if (targetWs !== wsId) broadcast(wsId, { type: 'note-removed', id: params.id, by: user.id });
-  broadcast(targetWs, { type: 'note', note: s, by: user.id, contentChanged: body.content !== undefined });
+  broadcast(targetWs, { type: 'note', note: s, by: user.id, contentChanged: !!next });
+  if (conflictCopy) {
+    // Both people changed the text. Theirs stays in the note, yours becomes a note next to it.
+    const copy = await callRoute('POST', `/api/workspaces/${targetWs}/notes`, user, {
+      id: conflictCopy.id, title: `${s.title || 'Untitled'} (${user.name.split(' ')[0]}'s version)`.slice(0, 300), icon: s.icon, content: conflictCopy.blocks,
+      folder_id: s.folder_id, category_id: s.category_id, tags: s.tags,
+    });
+    return { ...s, conflictCopy: copy, conflictWith: conflictCopy.by };
+  }
   return s;
 });
 
@@ -540,9 +613,9 @@ route('POST', '/api/notes/:id/duplicate', ({ user, params }) => {
   const newId = id();
   q.tx(() => {
     q.run(`INSERT INTO notes (id, workspace_id, folder_id, category_id, title, icon, color, content, plain_text, word_count, todo_done, todo_total, cover,
-      priority, status, video_type, publish_date, due_date, assignee_id, created_by, updated_by, created_at, updated_at)
+      priority, status, video_type, publish_date, due_date, assignee_id, created_by, updated_by, created_at, updated_at, content_at, content_by)
       SELECT ?, workspace_id, folder_id, category_id, title || ' (copy)', icon, color, content, plain_text, word_count, todo_done, todo_total, cover,
-      priority, status, video_type, publish_date, due_date, assignee_id, ?, ?, ?, ? FROM notes WHERE id = ?`, newId, user.id, user.id, now(), now(), src.id);
+      priority, status, video_type, publish_date, due_date, assignee_id, ?, ?, ?, ?, ?, ? FROM notes WHERE id = ?`, newId, user.id, user.id, now(), now(), now(), user.id, src.id);
     q.run('INSERT INTO note_tags (note_id, tag_id) SELECT ?, tag_id FROM note_tags WHERE note_id = ?', newId, src.id);
   });
   const s = noteSummary(newId);
@@ -590,6 +663,47 @@ route('GET', '/api/workspaces/:ws/search', ({ user, params, url }) => {
   });
 });
 
+// --- version history ---
+// Versions stay with the workspace they were written in, so moving a note into a team doesn't reveal older private drafts.
+route('GET', '/api/notes/:id/history', ({ user, params }) => {
+  const { wsId } = loadNote(params.id, user, 'editor');
+  return q.all(`SELECT v.id, v.title, v.word_count, v.reason, v.written_at, u.name, u.color FROM note_versions v LEFT JOIN users u ON u.id = v.user_id
+    WHERE v.note_id = ? AND v.workspace_id = ? ORDER BY v.saved_at DESC, v.rowid DESC`, params.id, wsId);
+});
+const loadVersion = (params, wsId) => q.get('SELECT * FROM note_versions WHERE id = ? AND note_id = ? AND workspace_id = ?', params.vid, params.id, wsId) || notFound('That version no longer exists');
+route('GET', '/api/notes/:id/history/:vid', ({ user, params }) => {
+  const v = loadVersion(params, loadNote(params.id, user, 'editor').wsId);
+  return { id: v.id, title: v.title, word_count: v.word_count, written_at: v.written_at, content: JSON.parse(v.content) };
+});
+// Puts text into the history without touching the note (used when you choose the other person's version).
+route('POST', '/api/notes/:id/history', ({ user, params, body }) => {
+  loadNote(params.id, user, 'editor');
+  if (!Array.isArray(body.content)) bad('Content must be a list of blocks');
+  return { id: keepVersion(params.id, { reason: 'set-aside', user: user.id, title: str(body.title, 300), content: JSON.stringify(body.content), words: derive(body.content).words }) };
+});
+route('POST', '/api/notes/:id/history/:vid/restore', ({ user, params }) => {
+  const { wsId } = loadNote(params.id, user, 'editor');
+  const v = loadVersion(params, wsId);
+  const blocks = JSON.parse(v.content); const d = derive(blocks);
+  q.tx(() => {
+    keepVersion(params.id);
+    q.run(`UPDATE notes SET title = ?, content = ?, plain_text = ?, word_count = ?, todo_done = ?, todo_total = ?, cover = ?, version = version + 1,
+      content_at = ?, content_by = ?, updated_at = ?, updated_by = ? WHERE id = ?`, v.title, v.content, d.plain, d.words, d.done, d.total, d.cover, now(), user.id, now(), user.id, params.id);
+  });
+  const s = noteSummary(params.id);
+  broadcast(wsId, { type: 'note', note: s, by: user.id, contentChanged: true });
+  return { ...s, content: blocks };
+});
+
+// The text of several notes at once, so the app can keep them on the device for offline use.
+route('POST', '/api/workspaces/:ws/contents', ({ user, params, body }) => {
+  requireRole(params.ws, user);
+  const ids = (Array.isArray(body.ids) ? body.ids : []).slice(0, 100).map(String);
+  if (!ids.length) return [];
+  return q.all(`SELECT id, version, content FROM notes WHERE workspace_id = ? AND id IN (${ids.map(() => '?').join(',')})`, params.ws, ...ids)
+    .map((n) => ({ id: n.id, version: n.version, content: JSON.parse(n.content) }));
+});
+
 // --- comments ---
 route('GET', '/api/notes/:id/comments', ({ user, params }) => {
   loadNote(params.id, user);
@@ -598,7 +712,9 @@ route('GET', '/api/notes/:id/comments', ({ user, params }) => {
 route('POST', '/api/notes/:id/comments', ({ user, params, body }) => {
   const { wsId } = loadNote(params.id, user, 'viewer');
   const text = str(body.body, 5000).trim() || bad('Write something first');
-  const cid = id();
+  const cid = clientId(body.id) || id();
+  const seen = q.get('SELECT id, body, created_at, user_id, note_id FROM comments WHERE id = ?', cid);
+  if (seen) { if (seen.note_id !== params.id || seen.user_id !== user.id) bad('Bad id'); return { ...seen, name: user.name, color: user.color }; }
   q.run('INSERT INTO comments (id, note_id, user_id, body, created_at) VALUES (?, ?, ?, ?, ?)', cid, params.id, user.id, text, now());
   broadcast(wsId, { type: 'comment', noteId: params.id, by: user.id });
   return { id: cid, body: text, created_at: now(), user_id: user.id, name: user.name, color: user.color };
@@ -666,7 +782,7 @@ async function callRoute(method, pathWithQuery, user, body = {}) {
 }
 
 const oauth = require('./oauth')({ q, verifyPassword, currentUser, rateLimit, clientIp, HttpError, APP_NAME, parseCookies });
-const mcp = require('./mcp')({ callRoute, listWorkspaces, oauth, APP_NAME, VERSION: require('../package.json').version });
+const mcp = require('./mcp')({ callRoute, listWorkspaces, oauth, APP_NAME, VERSION });
 
 // ---------- static files ----------
 const MIME = {
@@ -695,7 +811,7 @@ function serveFile(req, res, file, extraHeaders = {}) {
 
 function serveUpload(req, res, user, fid) {
   const up = q.get('SELECT workspace_id, mime, filename FROM uploads WHERE id = ?', fid);
-  if (!up || !user || !roleIn(up.workspace_id, user.id)) { res.writeHead(404); res.end('Not found'); return; }
+  if (!up || !user || !canSeeUpload(fid, up.workspace_id, user.id)) { res.writeHead(404); res.end('Not found'); return; }
   const inline = /^(image|video|audio)\//.test(up.mime) || up.mime === 'application/pdf';
   serveFile(req, res, path.join(UPLOAD_DIR, path.basename(fid)), {
     'content-type': up.mime, 'cache-control': 'private, max-age=31536000, immutable',
@@ -754,6 +870,7 @@ function cleanup() {
 }
 cleanup();
 setInterval(cleanup, 6 * 3600 * 1000).unref();
+backups.start();
 
 server.listen(PORT, () => console.log(`${APP_NAME} running on http://0.0.0.0:${PORT} (data in ${DATA_DIR})`));
 process.on('SIGTERM', () => server.close(() => process.exit(0)));
