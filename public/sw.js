@@ -49,3 +49,22 @@ self.addEventListener('fetch', (e) => {
     return cached || fresh;
   }));
 });
+
+// ---------- notifications ----------
+self.addEventListener('push', (e) => {
+  let m = {}; try { m = e.data.json(); } catch { /* shown without details */ }
+  e.waitUntil((async () => {
+    await self.registration.showNotification(m.title || 'Studio Notes', { body: m.body || 'You have a new notification', icon: '/icons/icon-192.png', badge: '/icons/badge.png', tag: m.tag || 'studio-notes', renotify: true, data: { url: m.url || '/tasks' } });
+    if (m.unread) await self.navigator.setAppBadge?.(m.unread).catch(() => {});
+  })());
+});
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const url = new URL(e.notification.data?.url || '/', location.origin).href;
+  e.waitUntil((async () => {
+    const open = (await self.clients.matchAll({ type: 'window', includeUncontrolled: true })).find((c) => new URL(c.url).origin === location.origin);
+    if (!open) return self.clients.openWindow(url);
+    open.postMessage({ type: 'open', url });
+    return open.focus().catch(() => self.clients.openWindow(url));
+  })());
+});

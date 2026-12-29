@@ -110,6 +110,10 @@ function broadcast(wsId, payload) {
   const msg = `data: ${JSON.stringify(payload)}\n\n`;
   for (const c of set) c.res.write(msg);
 }
+function sendToUser(userId, payload) {
+  const msg = `data: ${JSON.stringify(payload)}\n\n`;
+  for (const set of streams.values()) for (const c of set) if (c.userId === userId) c.res.write(msg);
+}
 setInterval(() => { for (const set of streams.values()) for (const c of set) c.res.write(': ping\n\n'); }, 25000).unref();
 
 // ---------- auth / permissions ----------
@@ -188,7 +192,7 @@ function derive(blocks) {
 
 const NOTE_COLS = `n.id, n.workspace_id, n.folder_id, n.category_id, n.title, n.icon, n.color, n.priority, n.status, n.video_type,
   n.publish_date, n.due_date, n.assignee_id, n.pinned, n.archived, n.trashed_at, n.created_by, n.updated_by, n.created_at, n.updated_at,
-  n.version, n.word_count, n.todo_done, n.todo_total, n.cover, substr(n.plain_text, 1, 220) AS excerpt`;
+  n.task_at, n.task_by, n.task_done_at, n.task_done_by, n.version, n.word_count, n.todo_done, n.todo_total, n.cover, substr(n.plain_text, 1, 220) AS excerpt`;
 
 function attachTags(notes) {
   if (!notes.length) return notes;
@@ -214,6 +218,11 @@ function belongs(table, rowId, wsId) {
   if (!r) bad(`Unknown ${table.replace(/s$/, '').replace(/ie$/, 'y')}`);
   return rowId;
 }
+
+// ---------- tasks and notifications ----------
+const push = require('./push').createPush({ q, id, now });
+const tasks = require('./tasks').createTasks({ q, id, now, push, sendToUser, roleIn });
+const saveTask = (noteId, p) => { const cols = Object.keys(p.set); if (cols.length) q.run(`UPDATE notes SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`, ...Object.values(p.set), noteId); };
 
 // ---------- version history ----------
 const HISTORY_GAP = 10 * 60 * 1000; // while one person keeps typing, keep one version per 10 minutes
@@ -544,6 +553,8 @@ route('POST', '/api/workspaces/:ws/notes', ({ user, params, body }) => {
   }
   const blocks = Array.isArray(body.content) ? body.content : [];
   const d = derive(blocks);
+  const assignee = body.assignee_id && roleIn(params.ws, body.assignee_id) ? body.assignee_id : null;
+  const task = tasks.plan(null, body, user, assignee);
   q.tx(() => {
     q.run(`INSERT INTO notes (id, workspace_id, folder_id, category_id, title, icon, color, content, plain_text, word_count, todo_done, todo_total, cover,
       priority, status, video_type, publish_date, due_date, assignee_id, created_by, updated_by, created_at, updated_at, content_at, content_by, pinned, archived)
@@ -552,11 +563,13 @@ route('POST', '/api/workspaces/:ws/notes', ({ user, params, body }) => {
     str(body.title, 300), str(body.icon, 16), body.color ? color(body.color) : '', JSON.stringify(blocks), d.plain, d.words, d.done, d.total, d.cover,
     Math.max(0, Math.min(4, Number(body.priority) || 0)), STATUSES.includes(body.status) ? body.status : null,
     VIDEO_TYPES.includes(body.video_type) ? body.video_type : null, dateStr(body.publish_date), dateStr(body.due_date),
-    body.assignee_id && roleIn(params.ws, body.assignee_id) ? body.assignee_id : null, user.id, user.id, now(), now(), now(), user.id, body.pinned ? 1 : 0, body.archived ? 1 : 0);
+    assignee, user.id, user.id, now(), now(), now(), user.id, body.pinned ? 1 : 0, body.archived ? 1 : 0);
     for (const t of Array.isArray(body.tags) ? body.tags : []) { belongs('tags', t, params.ws); q.run('INSERT OR IGNORE INTO note_tags (note_id, tag_id) VALUES (?, ?)', noteId, t); }
+    saveTask(noteId, task);
   });
   const s = noteSummary(noteId);
   broadcast(params.ws, { type: 'note', note: s, by: user.id });
+  tasks.after(noteId, user, task);
   return s;
 });
 
@@ -569,8 +582,10 @@ route('GET', '/api/notes/:id', ({ user, params }) => {
 });
 
 route('PATCH', '/api/notes/:id', async ({ user, params, body }) => {
-  const { wsId } = loadNote(params.id, user, 'editor');
-  const cur = q.get('SELECT version, content, content_by, updated_by FROM notes WHERE id = ?', params.id);
+  const cur = q.get('SELECT version, content, content_by, updated_by, assignee_id, task_at, task_by, task_done_at FROM notes WHERE id = ?', params.id);
+  // Someone who can only view may still tick a task that was given to them.
+  const tickOwn = !!cur?.task_at && cur.assignee_id === user.id && Object.keys(body).every((k) => k === 'task_done');
+  const { wsId } = loadNote(params.id, user, tickOwn ? 'viewer' : 'editor');
   const sets = []; const vals = [];
   const set = (col, v) => { sets.push(`${col} = ?`); vals.push(v); };
   let targetWs = wsId;
@@ -594,6 +609,9 @@ route('PATCH', '/api/notes/:id', async ({ user, params, body }) => {
   if (body.due_date !== undefined) set('due_date', dateStr(body.due_date));
   if (body.pinned !== undefined) set('pinned', body.pinned ? 1 : 0);
   if (body.archived !== undefined) set('archived', body.archived ? 1 : 0);
+  const assignee = targetWs !== wsId ? null : body.assignee_id !== undefined ? body.assignee_id || null : cur.assignee_id;
+  const task = tasks.plan(cur, body, user, assignee);
+  for (const [k, v] of Object.entries(task.set)) set(k, v);
   let next = null; let conflictCopy = null;
   if (body.content !== undefined) {
     if (!Array.isArray(body.content)) bad('Content must be a list of blocks');
@@ -628,6 +646,7 @@ route('PATCH', '/api/notes/:id', async ({ user, params, body }) => {
   const s = noteSummary(params.id);
   if (targetWs !== wsId) broadcast(wsId, { type: 'note-removed', id: params.id, by: user.id });
   broadcast(targetWs, { type: 'note', note: s, by: user.id, contentChanged: !!next });
+  tasks.after(params.id, user, task);
   if (conflictCopy) {
     // Both people changed the text. Theirs stays in the note, yours becomes a note next to it.
     const copy = await callRoute('POST', `/api/workspaces/${targetWs}/notes`, user, {
@@ -734,6 +753,20 @@ route('POST', '/api/workspaces/:ws/contents', ({ user, params, body }) => {
   if (!ids.length) return [];
   return q.all(`SELECT id, version, content FROM notes WHERE workspace_id = ? AND id IN (${ids.map(() => '?').join(',')})`, params.ws, ...ids)
     .map((n) => ({ id: n.id, version: n.version, content: JSON.parse(n.content) }));
+});
+
+// --- notifications ---
+route('GET', '/api/notifications', ({ user }) => tasks.list(user.id));
+route('POST', '/api/notifications/read', ({ user, body }) => tasks.markRead(user.id, { noteId: body.noteId }));
+route('GET', '/api/push', ({ user }) => ({ key: push.publicKey(), devices: push.devices(user.id).map((d) => ({ device: d.device, created_at: d.created_at })) }));
+route('POST', '/api/push/subscribe', ({ user, body }) => { if (!push.subscribe(user.id, body)) bad('This browser uses a notification service that is not supported'); return { ok: true }; });
+route('POST', '/api/push/unsubscribe', ({ user, body }) => { push.unsubscribe(user.id, body.endpoint); return { ok: true }; });
+route('POST', '/api/push/test', async ({ user, body }) => {
+  rateLimit(`push:${user.id}`, 10, 60000);
+  const out = await push.send(user.id, { title: '🔔 Notifications are on', body: 'You will be told here when someone gives you a task.', url: '/tasks', tag: 'test', test: true }, String(body.endpoint || '') || undefined);
+  if (!out.length) bad('Notifications are not switched on for this device');
+  if (out.every(Boolean)) throw new HttpError(502, `The notification could not be sent: ${out[0]}`);
+  return { ok: true };
 });
 
 // --- comments ---
@@ -912,11 +945,13 @@ function cleanup() {
   q.run('DELETE FROM sessions WHERE expires_at < ?', now());
   q.run('DELETE FROM oauth_tokens WHERE refresh_expires < ?', now());
   q.run('DELETE FROM notes WHERE trashed_at IS NOT NULL AND trashed_at < ?', now() - 30 * 864e5);
+  q.run('DELETE FROM notifications WHERE created_at < ?', now() - 60 * 864e5);
   q.run('DELETE FROM link_previews WHERE fetched_at < ?', now() - 30 * 864e5);
 }
 cleanup();
 setInterval(cleanup, 6 * 3600 * 1000).unref();
 backups.start();
+tasks.start();
 
 server.requestTimeout = 2 * 3600 * 1000; // large imports on slow connections
 server.listen(PORT, () => console.log(`${APP_NAME} running on http://0.0.0.0:${PORT} (data in ${DATA_DIR})`));

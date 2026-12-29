@@ -178,6 +178,38 @@ const MIGRATIONS = [
   `,
   // 4: an emoji or small picture for each person.
   `ALTER TABLE users ADD COLUMN icon TEXT NOT NULL DEFAULT '';`,
+  // 5: tasks, notifications and the devices that receive them.
+  `
+  ALTER TABLE notes ADD COLUMN task_at INTEGER;
+  ALTER TABLE notes ADD COLUMN task_by TEXT;
+  ALTER TABLE notes ADD COLUMN task_done_at INTEGER;
+  ALTER TABLE notes ADD COLUMN task_done_by TEXT;
+  ALTER TABLE notes ADD COLUMN task_remind_at INTEGER;
+  CREATE INDEX notes_remind ON notes(task_remind_at) WHERE task_remind_at IS NOT NULL;
+  CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  CREATE TABLE notifications (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+    type TEXT NOT NULL,
+    actor_id TEXT,
+    created_at INTEGER NOT NULL,
+    read_at INTEGER
+  );
+  CREATE INDEX notifications_user ON notifications(user_id, created_at);
+  CREATE INDEX notifications_note ON notifications(note_id);
+  CREATE TABLE push_devices (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    device TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    last_ok INTEGER
+  );
+  CREATE INDEX push_devices_user ON push_devices(user_id);
+  `,
 ];
 
 const cache = new Map(); // prepared statements

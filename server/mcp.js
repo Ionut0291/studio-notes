@@ -159,6 +159,7 @@ const noteMeta = {
   due_date: { type: 'string', description: 'Due date YYYY-MM-DD, or empty string to clear.' },
   icon: { type: 'string', description: 'One emoji shown next to the title, e.g. 🎬' },
   folder: { type: 'string', description: 'Folder name or id. Empty string removes it from its folder.' },
+  task_for: { type: 'string', description: 'Turn the note into a task for this member (name, see get_workspace_setup). They get a notification straight away and a reminder every 24 hours until it is completed. Empty string: no longer a task.' },
 };
 
 const TOOLS = [
@@ -171,6 +172,7 @@ const TOOLS = [
     description: 'List notes (titles and details, not full content), newest change first. Filter by status, category, tag or folder. Use get_note to read one in full.',
     inputSchema: { type: 'object', properties: {
       workspace: ws, status: { type: 'string', enum: STATUS_NAMES }, category: { type: 'string' }, tag: { type: 'string' }, folder: { type: 'string' },
+      tasks: { type: 'string', enum: ['open', 'completed'], description: 'Only notes that are tasks, open or completed.' },
       include_archived: { type: 'boolean', description: 'Include archived notes (default false).' },
       in_bin: { type: 'boolean', description: 'List only notes in the bin instead (default false).' },
       sort: { type: 'string', enum: ['updated', 'publish_date', 'due_date', 'priority', 'created'], description: 'Default: updated.' },
@@ -197,6 +199,7 @@ const TOOLS = [
       ...noteMeta,
       tags: { type: 'array', items: { type: 'string' }, description: 'Replace all tags with these names.' },
       add_tags: { type: 'array', items: { type: 'string' }, description: 'Tag names to add, keeping the existing ones.' },
+      task_completed: { type: 'boolean', description: 'Tick a task as completed (the person who gave it is notified), or false to reopen it.' },
       pinned: { type: 'boolean' }, archived: { type: 'boolean' },
     }, required: ['note_id'] }, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false } },
   { name: 'add_comment', title: 'Comment on a note', description: 'Add a comment to a note, shown in its comments panel under your name.',
@@ -224,7 +227,7 @@ module.exports = function createMcp({ callRoute, listWorkspaces, oauth, APP_NAME
   function findIn(list, wanted, kind, data) {
     const w = String(wanted).trim().replace(/^#/, '').toLowerCase();
     return list.find((x) => x.id.toLowerCase() === w) || list.find((x) => x.name.toLowerCase() === w)
-      || fail(`No ${kind} called "${wanted}". Existing ${kind === 'category' ? 'categories' : kind + 's'}: ${list.map((x) => x.name).join(', ') || 'none'}.${kind === 'folder' ? '' : ' Create it in the app (Settings → Categories & tags) or use one of these.'}`);
+      || fail(`No ${kind} called "${wanted}". Existing ${kind === 'category' ? 'categories' : kind + 's'}: ${list.map((x) => x.name).join(', ') || 'none'}.${kind === 'folder' || kind === 'member' ? '' : ' Create it in the app (Settings → Categories & tags) or use one of these.'}`);
   }
   function folderPath(folders, id) {
     const parts = []; let f = folders.find((x) => x.id === id);
@@ -240,6 +243,7 @@ module.exports = function createMcp({ callRoute, listWorkspaces, oauth, APP_NAME
       tags: (n.tags || []).map((t) => data.tags.find((x) => x.id === t)?.name).filter(Boolean),
       folder: n.folder_id ? folderPath(data.folders, n.folder_id) : null,
       assignee: n.assignee_id ? data.members.find((m) => m.id === n.assignee_id)?.name || null : null,
+      task: n.task_at ? { given_by: data.members.find((m) => m.id === n.task_by)?.name || null, completed: !!n.task_done_at, completed_at: iso(n.task_done_at) || undefined } : undefined,
       words: n.word_count, todos: n.todo_total ? `${n.todo_done}/${n.todo_total} done` : undefined,
       pinned: n.pinned ? true : undefined, archived: n.archived ? true : undefined, in_bin: n.trashed_at ? true : undefined,
       updated: iso(n.updated_at),
@@ -259,6 +263,8 @@ module.exports = function createMcp({ callRoute, listWorkspaces, oauth, APP_NAME
     if (args.video_type !== undefined) out.video_type = args.video_type === 'none' ? null : (VIDEO_TYPE_NAMES.includes(args.video_type) ? args.video_type : fail(`video_type must be one of: ${VIDEO_TYPE_NAMES.join(', ')}`));
     if (args.publish_date !== undefined) out.publish_date = args.publish_date || null;
     if (args.due_date !== undefined) out.due_date = args.due_date || null;
+    if (args.task_for !== undefined) { const m = args.task_for === '' ? null : findIn(data.members, String(args.task_for).replace(/^@/, ''), 'member'); out.task = !!m; out.assignee_id = m?.id || null; }
+    if (args.task_completed !== undefined) out.task_done = !!args.task_completed;
     if (args.pinned !== undefined) out.pinned = !!args.pinned;
     if (args.archived !== undefined) out.archived = !!args.archived;
     const tagIds = async (names) => {
@@ -302,6 +308,7 @@ module.exports = function createMcp({ callRoute, listWorkspaces, oauth, APP_NAME
     async list_notes(user, a) {
       const w = pickWorkspace(user, a.workspace); const d = await loadWs(user, w.id);
       let list = d.notes.filter((n) => (a.in_bin ? !!n.trashed_at : !n.trashed_at) && (a.include_archived || a.in_bin || !n.archived));
+      if (a.tasks) list = list.filter((n) => n.task_at && !!n.task_done_at === (a.tasks === 'completed'));
       if (a.status) list = list.filter((n) => n.status === a.status);
       if (a.category) { const c = findIn(d.categories, a.category, 'category'); list = list.filter((n) => n.category_id === c.id); }
       if (a.tag) { const t = findIn(d.tags, a.tag, 'tag'); list = list.filter((n) => (n.tags || []).includes(t.id)); }

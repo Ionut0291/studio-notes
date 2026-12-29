@@ -31,6 +31,7 @@ Most note apps aren't built for making videos. Studio Notes keeps every idea, sc
 - 🎨 **Colour-coded** folders, categories and tags
 - 🎙️ **Teleprompter** with word count and an estimate of speaking time
 - 👥 **Teams** with invite links, roles, comments, assignees and live sync
+- ✅ **Tasks with reminders**: type `@name` to give someone a job; their phone reminds them every 24 hours until they tick it
 - 📴 **Works offline**: read, write and add ideas without a connection, and it syncs when you're back
 - 🕘 **Version history** and **daily backups**, so nothing gets lost
 - 📱 **Installable app** for desktop and mobile, with dark mode
@@ -205,6 +206,21 @@ A small **Offline** label at the top shows how many changes are waiting. They're
 - **Notes are stored on the device** until you sign out, so sign out on devices you share or give away. Signing out removes them.
 
 ---
+
+## Tasks and notifications
+
+1. Type `@` and a name on the Home screen, in a note's title or in its text, or press **New task**. Example: `Find 5 computers worth buying @Sam`.
+2. Sam gets a notification straight away, and a reminder every 24 hours.
+3. Sam opens the note, adds links and notes, and ticks **TASK COMPLETED** at the bottom. The reminders stop and you get a notification.
+
+A task has one person. You can give it to someone else, reopen it, or turn it back into a normal note. Archiving a note or putting it in the bin stops its reminders.
+
+**Turn on notifications** once on every phone and computer, in **Settings → Notifications**, then press **Send a test**.
+
+- **HTTPS is required**, as with offline use.
+- **iPhone and iPad** (iOS 16.4 or newer): add the app to the Home Screen first and turn notifications on from there. Safari tabs can't receive them.
+- The server sends messages through the browser maker's push service (Apple, Google, Mozilla or Microsoft), so it needs outgoing internet access. The content is encrypted for your device and those services can't read it.
+- Without notifications turned on, everything still appears under the bell in the app.
 
 ## Inviting your team
 

@@ -131,11 +131,14 @@ function describe(blocks) {
   let cover = ''; for (const b of blocks) { if (b.preview?.image) { cover = b.preview.image; break; } if (b.type === 'image' && b.src) { cover = b.src; break; } }
   return { excerpt: plainText(blocks).slice(0, 220), word_count: words, todo_done: todos.filter((b) => b.checked).length, todo_total: todos.length, cover };
 }
-const EMPTY = { folder_id: null, category_id: null, title: '', icon: '', color: '', priority: 0, status: null, video_type: null, publish_date: null, due_date: null, assignee_id: null, pinned: 0, archived: 0, trashed_at: null, tags: [], version: 0 };
+const EMPTY = { folder_id: null, category_id: null, title: '', icon: '', color: '', priority: 0, status: null, video_type: null, publish_date: null, due_date: null, assignee_id: null, pinned: 0, archived: 0, trashed_at: null, tags: [], task_at: null, task_by: null, task_done_at: null, task_done_by: null, version: 0 };
 function overlay(note, r) {
   if (!r) return note;
   const n = { ...(note || { ...EMPTY, id: r.id, workspace_id: r.wsId, created_by: userId, created_at: r.created_at }), ...r.props };
   for (const k of ['pinned', 'archived']) n[k] = n[k] ? 1 : 0;
+  const { task, task_done: done } = r.props; delete n.task; delete n.task_done;
+  if (task !== undefined) { if (!task) n.task_at = n.task_by = n.task_done_at = n.task_done_by = null; else if (!n.task_at) { n.task_at = r.at; n.task_by = userId; } }
+  if (done !== undefined && n.task_at) { if (!done) n.task_done_at = n.task_done_by = null; else if (!n.task_done_at) { n.task_done_at = r.at; n.task_done_by = userId; } }
   if (r.content) Object.assign(n, describe(r.content));
   if (r.trash === true) { n.trashed_at = n.trashed_at || r.at; n.pinned = 0; } else if (r.trash === false) n.trashed_at = null;
   if (!note || r.content || r.at > (n.updated_at || 0)) { n.updated_at = r.at; n.updated_by = userId; }

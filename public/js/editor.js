@@ -1,6 +1,6 @@
 // A Notion-style block editor: slash commands, markdown shortcuts, drag to reorder,
 // link preview cards, YouTube embeds, image uploads and an inline formatting toolbar.
-import { h, icon, esc, sanitize, menu, popover, closePopovers, toast, youtubeId, isUrl, emojiPicker, colorPicker } from './ui.js';
+import { h, icon, esc, sanitize, menu, popover, closePopovers, toast, youtubeId, isUrl, emojiPicker, colorPicker, avatar } from './ui.js';
 import { upload, linkPreview } from './api.js';
 
 export const TEXT_TYPES = new Set(['p', 'h1', 'h2', 'h3', 'ul', 'ol', 'todo', 'quote', 'callout', 'code']);
@@ -73,7 +73,8 @@ function parseLine(line) {
 }
 
 export class Editor {
-  constructor(root, { blocks, readOnly = false, wsId, onChange }) {
+  constructor(root, { blocks, readOnly = false, wsId, onChange, people = () => [], onMention }) {
+    this.people = people; this.onMention = onMention;
     this.root = root; this.readOnly = readOnly; this.wsId = wsId; this.onChange = onChange;
     this.blocks = Array.isArray(blocks) && blocks.length ? structuredClone(blocks) : [{ id: uid(), type: 'p', text: '' }];
     this.slash = null; this.toolbar = null; this.currentId = null;
@@ -400,14 +401,20 @@ export class Editor {
 
   // ---------- slash menu ----------
   checkSlash(b, el) {
+    if (this.tagging) return;
     const r = selRange(); if (!r || !r.collapsed) return this.closeSlash();
     const pre = document.createRange(); pre.selectNodeContents(el); pre.setEnd(r.endContainer, r.endOffset);
     const before = pre.toString();
-    const m = before.match(/(?:^|[\s ])\/([\w ]{0,20})$/);
+    // A name that was already tagged stays as it is.
+    const last = [...pre.cloneContents().querySelectorAll('b')].pop()?.textContent || '';
+    const at = this.onMention && !(last.startsWith('@') && before.trimEnd().endsWith(last)) && before.match(/(?:^|\s)@([\p{L}\p{N}'’.\s-]{0,40})$/u);
+    const m = at || before.match(/(?:^|[\s ])\/([\w ]{0,20})$/);
     if (!m) return this.closeSlash();
     const term = m[1].toLowerCase();
-    const items = BLOCK_DEFS.filter((d) => !term || d.label.toLowerCase().includes(term) || d.keys?.includes(term) || d.type === term);
-    if (!items.length && term.length > 3) return this.closeSlash();
+    const items = at ? this.people(m[1]).map((p) => ({ person: p, label: p.name, hint: 'Give them this note as a task' })) : BLOCK_DEFS.filter((d) => !term || d.label.toLowerCase().includes(term) || d.keys?.includes(term) || d.type === term);
+    if (!items.length && (at || term.length > 3)) return this.closeSlash();
+    // The whole name and a space: that's them, no need to pick from the list.
+    if (at && items.length === 1 && /\s$/.test(m[1]) && [items[0].person.name, items[0].person.name.split(' ')[0]].some((x) => x.toLowerCase() === term.trim())) { this.closeSlash(); this.tagPerson(b, el, m[1].length, items[0].person); return; }
     const rect = r.getClientRects()[0] || el.getBoundingClientRect();
     if (!this.slash) {
       this.slash = { block: b, el, index: 0 };
@@ -419,22 +426,34 @@ export class Editor {
   drawSlash() {
     const s = this.slash; if (!s) return;
     const list = s.pop.el.querySelector('.slash');
-    list.replaceChildren(h('div', { class: 'menu-header' }, s.items.length ? 'Blocks' : 'No matches'),
+    list.replaceChildren(h('div', { class: 'menu-header' }, s.items[0]?.person ? 'Give a task to' : s.items.length ? 'Blocks' : 'No matches'),
       ...s.items.map((d, i) => h('button', { class: `menu-item ${i === s.index ? 'active' : ''}`, type: 'button',
         onmousedown: (e) => { e.preventDefault(); this.applySlash(d); }, onmouseenter: () => { s.index = i; list.querySelectorAll('.menu-item').forEach((x, j) => x.classList.toggle('active', j === i)); } },
-      h('span', { class: 'slash-ic' }, icon(d.icon, 18)), h('span', { class: 'menu-label' }, d.label, h('small', null, d.hint)))));
+      h('span', { class: 'slash-ic' }, d.person ? avatar(d.person, 22) : icon(d.icon, 18)), h('span', { class: 'menu-label' }, d.label, h('small', null, d.hint)))));
     list.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
   }
   closeSlash() { if (this.slash) { const p = this.slash.pop; this.slash = null; p.close(); } }
   applySlash(def) {
     const { block: b, el, term } = this.slash;
     this.closeSlash();
+    if (def.person) { this.tagPerson(b, el, term.length, def.person); return; }
     el.focus();
     const sel = getSelection();
     for (let i = 0; i < (term || '').length + 1; i++) sel.modify('extend', 'backward', 'character');
     if (!sel.isCollapsed) sel.getRangeAt(0).deleteContents();
     b.text = clean(el.innerHTML);
     this.applyType(b, def.type);
+  }
+  tagPerson(b, el, typed, person) {
+    el.focus();
+    const sel = getSelection();
+    for (let i = 0; i < typed + 1; i++) sel.modify('extend', 'backward', 'character');
+    this.tagging = true; // our own change, not typing
+    document.execCommand('insertHTML', false, `<b>@${esc(person.name)}</b>&nbsp;`);
+    if (document.queryCommandState('bold')) document.execCommand('bold');
+    this.tagging = false;
+    b.text = clean(el.innerHTML); this.changed();
+    this.onMention(person);
   }
   applyType(b, type) {
     if (!b) return;

@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.4.0 (29 December 2026)
+
+- **Tasks.** Give any note to someone in your workspace: type `@` and their name on the Home screen, in a title or in the text, or use *New task*. The note gets a big **TASK COMPLETED** tick at the bottom.
+- **Notifications on phones and computers**, even when the app is closed. The person is told straight away and reminded **every 24 hours** until the task is ticked. Whoever gave the task is told when it is done. Turn them on once per device in Settings → Notifications.
+- **Tasks page** with *For me*, *Given by me* and *Everyone*, a bell with recent notifications, and *For you to do* on the Home screen.
+- Ticking works offline and is sent when you are back. People with view-only access can tick their own tasks.
+- The Claude connector can give, list and complete tasks.
+
+**Upgrading**
+- Nothing to do: the database is upgraded on the first start, and a copy of the old one is saved in `/data/backups` first.
+- Notifications need HTTPS, and outgoing internet access for the server. After moving to another server, each device registers again when the app is opened there.
+
 ## 1.3.1 (29 December 2026)
 
 - **Fixed:** behind Cloudflare, the old version could keep showing for hours after an update. New versions now appear the first time you open the app.

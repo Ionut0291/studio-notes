@@ -4,10 +4,11 @@ import { api, get, post, patch, del, ApiError, sendImport } from './api.js';
 import { Editor, toMarkdown, toScript } from './editor.js';
 import { TEMPLATES } from './templates.js';
 import * as OFF from './offline.js';
+import * as PUSH from './notify.js';
 
 // ---------------- state ----------------
 const S = {
-  config: null, user: null, workspaces: [], wsId: null, ws: null, es: null, cleanup: null, installEvt: null,
+  config: null, user: null, workspaces: [], wsId: null, ws: null, es: null, cleanup: null, installEvt: null, unread: 0, push: null,
   filters: { priority: null, status: null, category: null, tag: null, assignee: null },
   cal: new Date(new Date().getFullYear(), new Date().getMonth(), 1), calSelected: todayStr(),
   prefs: Object.assign({ theme: 'system', view: 'grid', sort: 'updated', covers: true, collapsed: {}, sidebarHidden: false }, safeJson(localStorage.getItem('sn-prefs'))),
@@ -60,7 +61,7 @@ function parseRoute() {
   else if ((r = m(/^\/c\/([\w-]+)$/))) r = { name: 'category', id: r[1] };
   else if ((r = m(/^\/t\/([\w-]+)$/))) r = { name: 'tag', id: r[1] };
   else if ((r = m(/^\/join\/([\w-]+)$/))) r = { name: 'join', code: r[1] };
-  else r = { name: { '/notes': 'notes', '/board': 'board', '/calendar': 'calendar', '/attention': 'attention', '/pinned': 'pinned', '/archive': 'archive', '/trash': 'trash' }[p] || 'home' };
+  else r = { name: { '/notes': 'notes', '/board': 'board', '/calendar': 'calendar', '/attention': 'attention', '/tasks': 'tasks', '/pinned': 'pinned', '/archive': 'archive', '/trash': 'trash' }[p] || 'home' };
   return r;
 }
 
@@ -91,7 +92,8 @@ async function startSession(savedMe) {
   const wsId = S.workspaces.some((w) => w.id === S.prefs.lastWs) ? S.prefs.lastWs : S.workspaces[0]?.id;
   buildShell();
   await switchWorkspace(wsId, { navigateHome: false });
-  OFF.sync(); keepDeviceCopy();
+  OFF.sync(); keepDeviceCopy(); loadUnread();
+  PUSH.keep().catch(() => {}).then(() => PUSH.state()).then((v) => { S.push = v; if (parseRoute().name === 'home') renderView(); }).catch(() => {});
 }
 
 // ---------------- offline & sync ----------------
@@ -175,13 +177,17 @@ function connectEvents() {
     broken = true; OFF.check();
     if (es.readyState === EventSource.CLOSED) setTimeout(() => { if (S.es === es && OFF.isOnline()) { connectEvents(); reloadMeta(); S.onReconnect?.(); } }, 5000);
   };
-  S.es.onopen = () => { if (broken) { broken = false; reloadMeta(); S.onReconnect?.(); } };
+  S.es.onopen = () => { if (broken) { broken = false; reloadMeta(); loadUnread(); S.onReconnect?.(); } };
   S.es.onmessage = (ev) => {
     let m; try { m = JSON.parse(ev.data); } catch { return; }
     if (m.type === 'note') { OFF.remember(m.note); upsertNote(OFF.withPending(m.note), { silent: true }); S.onRemoteNote?.(m); if (m.contentChanged && m.by !== S.user.id) keepDeviceCopy(); }
     else if (m.type === 'note-removed') { OFF.remember({ id: m.id, wsId: S.wsId }, true); removeNote(m.id); }
     else if (m.type === 'meta') reloadMeta();
-    else if (m.type === 'comment') S.onComment?.(m);
+    else if (m.type === 'notification') {
+      setUnread(m.unread);
+      if (m.text && parseRoute().id === m.noteId && document.visibilityState === 'visible') { markSeen(m.noteId); toast(m.text, { timeout: 6000 }); }
+      else if (m.text && S.push !== 'on') toast(m.text, { timeout: 8000, action: { label: 'Open', run: () => navigate(`/n/${m.noteId}`) } });
+    } else if (m.type === 'comment') S.onComment?.(m);
     else if (m.type === 'workspace-deleted') { toast('This workspace was deleted'); get('/workspaces').then((w) => { S.workspaces = w; switchWorkspace(w[0].id); }); }
   };
 }
@@ -282,6 +288,7 @@ function renderSidebar() {
   const r = parseRoute();
   const notes = S.ws.notes.filter(live);
   const attention = notes.filter((n) => n.priority >= 3 && n.status !== 'published').length;
+  const todo = notes.filter(isMyTask).length;
   const navItem = (href, ic, label, active, count, cls = '') => h('a', { class: `nav-item ${active ? 'active' : ''} ${cls}`, href }, icon(ic, 17), h('span', { class: 'nav-label' }, label), count ? h('span', { class: 'count' }, count) : null);
   const ws = S.ws.workspace;
 
@@ -312,9 +319,11 @@ function renderSidebar() {
     h('div', { class: 'side-top' }, wsBtn),
     h('div', { class: 'side-quick' },
       h('button', { class: 'nav-item', onclick: openPalette }, icon('search', 17), h('span', { class: 'nav-label' }, 'Search'), h('kbd', null, navigator.platform.includes('Mac') ? '⌘K' : 'Ctrl K')),
-      canEdit() ? h('button', { class: 'nav-item new-note', onclick: () => newNote() }, icon('plus', 17), h('span', { class: 'nav-label' }, 'New note')) : null),
+      canEdit() ? h('button', { class: 'nav-item new-note', onclick: () => newNote() }, icon('plus', 17), h('span', { class: 'nav-label' }, 'New note')) : null,
+      canEdit() ? h('button', { class: 'nav-item new-task', onclick: () => { closeDrawer(); newTask(); } }, icon('todo', 17), h('span', { class: 'nav-label' }, 'New task')) : null),
     h('nav', { class: 'side-nav' },
       navItem('/', 'home', 'Home', r.name === 'home'),
+      navItem('/tasks', 'todo', 'Tasks', r.name === 'tasks', todo, todo ? 'hot' : ''),
       navItem('/notes', 'notes', 'All notes', r.name === 'notes', notes.length),
       navItem('/board', 'board', 'Video pipeline', r.name === 'board'),
       navItem('/calendar', 'calendar', 'Content calendar', r.name === 'calendar'),
@@ -356,7 +365,7 @@ function renderBottomNav() {
   const r = parseRoute().name;
   const b = (href, ic, label, on) => h('a', { class: `bn-item ${on ? 'active' : ''}`, href }, icon(ic, 21), h('span', null, label));
   $bottom.replaceChildren(
-    b('/', 'home', 'Home', r === 'home'), b('/notes', 'notes', 'Notes', ['notes', 'folder', 'category', 'tag', 'pinned', 'attention'].includes(r)),
+    b('/', 'home', 'Home', r === 'home'), b('/notes', 'notes', 'Notes', ['notes', 'folder', 'category', 'tag', 'pinned', 'attention', 'tasks'].includes(r)),
     canEdit() ? h('button', { class: 'bn-new', 'aria-label': 'New note', onclick: () => newNote() }, icon('plus', 24)) : null,
     b('/board', 'board', 'Pipeline', r === 'board'), b('/calendar', 'calendar', 'Calendar', r === 'calendar'));
   $app.classList.toggle('in-note', r === 'note');
@@ -431,8 +440,10 @@ function newNote(defaults = {}) {
   if (r.name === 'folder' && !('folder_id' in defaults)) defaults.folder_id = r.id;
   if (r.name === 'category' && !('category_id' in defaults)) defaults.category_id = r.id;
   if (r.name === 'tag' && !defaults.tags) defaults.tags = [r.id];
-  const grid = h('div', { class: 'tpl-grid' }, TEMPLATES.map((t, i) => h('button', { class: 'tpl', autofocus: i === 0, onclick: () => { m.close(); createFromTemplate(t, defaults); } },
-    h('span', { class: 'tpl-emoji' }, t.emoji), h('b', null, t.name), h('small', null, t.desc))));
+  const taskTile = h('button', { class: 'tpl', onclick: () => { m.close(); newTask(defaults); } }, h('span', { class: 'tpl-emoji' }, '📋'), h('b', null, 'Task'), h('small', null, 'Give someone a job, with reminders until it is done'));
+  const tiles = TEMPLATES.map((t, i) => h('button', { class: 'tpl', autofocus: i === 0, onclick: () => { m.close(); createFromTemplate(t, defaults); } },
+    h('span', { class: 'tpl-emoji' }, t.emoji), h('b', null, t.name), h('small', null, t.desc))); tiles.splice(1, 0, taskTile);
+  const grid = h('div', { class: 'tpl-grid' }, tiles);
   const m = modal({ title: 'New note', body: grid, wide: true });
   setTimeout(() => grid.querySelector('.tpl')?.focus(), 30);
 }
@@ -458,6 +469,136 @@ async function trashNote(id) {
   toast('Moved to trash', { action: { label: 'Undo', run: () => restoreNote(id) } });
 }
 async function restoreNote(id) { const n = byId(S.ws.notes, id); if (n) upsertNote(await OFF.setTrashed(n, false)); }
+
+// ---------------- tasks ----------------
+const isMyTask = (n) => !!n.task_at && !n.task_done_at && n.assignee_id === S.user.id;
+const taskChip = (n) => (!n.task_at ? null : n.task_done_at ? chip('Completed', 'green', 'check', 'task') : chip('Task', 'blue', 'todo', 'task'));
+const firstName = (p) => p.name.split(' ')[0];
+const toldText = (p) => (p.id === S.user.id ? 'Task added. You get a reminder every 24 hours until it is ticked.' : `Task given to ${p.name}. ${OFF.isOnline() ? 'They get a notification now' : 'They get a notification when you are back online'}.`);
+// People whose name starts with what was typed after the @.
+function matchPeople(term) {
+  const t = term.trim().toLowerCase();
+  return S.ws.members.filter((p) => p.name.toLowerCase().startsWith(t) || (!/\s$/.test(term) && p.name.toLowerCase().split(/\s+/).some((w) => w.startsWith(t)))).sort((a, b) => (a.id === S.user.id) - (b.id === S.user.id));
+}
+// Finds "@Name" in a line of text and gives back the person and the text without it.
+function findMention(text) {
+  const firsts = S.ws.members.map((p) => firstName(p).toLowerCase());
+  const names = S.ws.members.flatMap((p) => [[p.name, p], ...(firsts.filter((x) => x === firstName(p).toLowerCase()).length === 1 ? [[firstName(p), p]] : [])]).sort((a, b) => b[0].length - a[0].length);
+  for (const [name, person] of names) {
+    const m = text.match(new RegExp(`(^|\\s)@${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'iu'));
+    if (m) return { person, text: (text.slice(0, m.index) + ' ' + text.slice(m.index + m[0].length)).replace(/\s+/g, ' ').trim() };
+  }
+  return null;
+}
+// Shows who can be tagged while typing @ in a single-line field.
+function mentionInput(el, onPick) {
+  let pop = null; let at = null; let items = []; let index = 0;
+  const close = () => { const p = pop; pop = null; p?.close(); };
+  const pick = (p) => { const m = at; close(); el.focus(); onPick(p, m); el.dispatchEvent(new Event('input')); };
+  const draw = () => pop.el.querySelector('.menu').replaceChildren(h('div', { class: 'menu-header' }, 'Give a task to'), ...items.map((p, i) => h('button', { type: 'button', class: `menu-item ${i === index ? 'active' : ''}`, onpointerdown: (e) => e.preventDefault(), onclick: () => pick(p) }, avatar(p, 22), h('span', { class: 'menu-label' }, p.name + (p.id === S.user.id ? ' (you)' : '')))),
+    S.ws.members.length < 2 ? h('p', { class: 'muted small menu-note' }, 'To tag other people, switch to a team workspace.') : null);
+  el.addEventListener('input', () => {
+    const end = el.selectionStart; const m = el.value.slice(0, end).match(/(?:^|\s)@([\p{L}\p{N}'’. -]{0,40})$/u);
+    items = m ? matchPeople(m[1]) : [];
+    if (!items.length) { close(); return; }
+    at = { start: end - m[1].length - 1, end }; index = Math.min(index, items.length - 1);
+    if (/\S\s$/.test(m[1])) { close(); return; } // whole name typed
+    if (!pop) { index = 0; pop = popover(el, h('div', { class: 'menu mention' }), { sheet: false, cls: 'menu-pop', onClose: () => { pop = null; } }); }
+    draw();
+  });
+  el.addEventListener('keydown', (e) => {
+    if (!pop) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); index = (index + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length; draw(); }
+    else if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pick(items[index]); }
+  });
+  el.addEventListener('blur', () => setTimeout(close, 200));
+}
+function pickPerson(anchor, onPick) {
+  const people = [...S.ws.members].sort((a, b) => (a.id === S.user.id) - (b.id === S.user.id));
+  return menu(anchor, people.map((p) => ({ label: p.name + (p.id === S.user.id ? ' (you)' : ''), color: p.color, onClick: () => { closePopovers(); onPick(p); } })), { title: 'Give this task to', keepOthers: true });
+}
+const save = (n) => (changes) => updateNote(n.id, changes);
+async function giveTask(n, person, set = save(n)) {
+  if (n.task_at && !n.task_done_at && n.assignee_id === person.id) return; // already theirs
+  await set({ task: true, assignee_id: person.id, task_done: false });
+  toast(toldText(person), { timeout: 5000 });
+}
+async function tickTask(n, done, set = save(n)) {
+  const by = member(n.task_by);
+  await set({ task_done: done });
+  if (!done) toast('Task reopened'); else toast(by && by.id !== S.user.id ? `Task completed 🎉 ${by.name} ${OFF.isOnline() ? 'has been told' : 'is told when you are back online'}.` : 'Task completed 🎉');
+}
+const escapeText = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+async function createTask({ title, person, notes = '', due = null, priority = 0, extra = {} }) {
+  const content = notes.split('\n').map((x) => x.trim()).filter(Boolean).map((x) => (/^https?:\/\/\S+$/i.test(x) ? { id: OFF.newId(), type: 'bookmark', url: x } : { id: OFF.newId(), type: 'p', text: escapeText(x) }));
+  content.push({ id: OFF.newId(), type: 'p', text: '' });
+  try {
+    const n = await OFF.createNote(S.wsId, { ...extra, title, icon: '📋', content, priority, due_date: due, assignee_id: person.id, task: true });
+    upsertNote(n); toast(toldText(person), { timeout: 6000, action: { label: 'Open', run: () => navigate(`/n/${n.id}`) } });
+    return n;
+  } catch (e) { toast(e.message, { type: 'error' }); return null; }
+}
+function newTask(extra = {}) {
+  if (!canEdit()) return;
+  const others = S.ws.members.filter((p) => p.id !== S.user.id);
+  let person = others.length === 1 ? others[0] : others.length ? null : S.ws.members[0];
+  const what = h('input', { class: 'input', maxLength: 300, placeholder: 'Search for 5 computers worth buying on eBay' });
+  const notes = h('textarea', { class: 'input', rows: 3, placeholder: 'Details or links (optional)' });
+  const due = h('input', { class: 'input', type: 'date' });
+  const who = h('div', { class: 'who-list' });
+  const draw = () => who.replaceChildren(...[...others, S.ws.members.find((p) => p.id === S.user.id)].filter(Boolean).map((p) => h('button', { type: 'button', class: `who ${person?.id === p.id ? 'on' : ''}`, 'aria-pressed': String(person?.id === p.id), onclick: () => { person = p; draw(); } }, avatar(p, 24), p.name + (p.id === S.user.id ? ' (you)' : ''))));
+  draw();
+  const field = (label, el) => h('label', { class: 'field' }, h('span', { class: 'field-label' }, label), el);
+  mentionInput(what, (p, m) => { what.value = (what.value.slice(0, m.start) + what.value.slice(m.end)).replace(/\s+/g, ' '); person = p; draw(); });
+  const go = () => {
+    const t = findMention(what.value); const title = (t ? t.text : what.value).trim(); if (t) person = t.person;
+    if (!title) { what.focus(); toast('Write what needs to be done', { type: 'error' }); return false; }
+    if (!person) { toast('Choose who should do it', { type: 'error' }); return false; }
+    const { folder_id, category_id, tags } = extra;
+    createTask({ title, person, notes: notes.value, due: due.value || null, extra: Object.fromEntries(Object.entries({ folder_id, category_id, tags }).filter(([, v]) => v)) }); return true;
+  };
+  what.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.defaultPrevented) { e.preventDefault(); if (go()) m.close(); } });
+  const m = modal({ title: 'New task', body: h('div', { class: 'stack task-form' }, field('What needs to be done?', what),
+    h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Who should do it?'), who, others.length ? null : h('p', { class: 'muted small' }, 'You are in a workspace with only you in it. Switch to your team workspace to give tasks to others.')),
+    field('Notes', notes), field('Due date (optional)', due)), actions: [{ label: 'Cancel' }, { label: 'Give task', primary: true, onClick: go }] });
+}
+
+// ---------------- notifications ----------------
+let $bell;
+function setUnread(n) {
+  S.unread = n || 0;
+  if ($bell) { $bell.classList.toggle('has', S.unread > 0); $bell.lastChild.textContent = S.unread > 9 ? '9+' : S.unread || ''; $bell.setAttribute('aria-label', S.unread ? `Notifications, ${S.unread} new` : 'Notifications'); }
+  (S.unread ? navigator.setAppBadge?.(S.unread) : navigator.clearAppBadge?.())?.catch(() => {});
+}
+const loadUnread = () => get('/notifications').then((r) => setUnread(r.unread)).catch(() => {});
+const markSeen = (noteId) => { if (OFF.isOnline() && (S.unread || !noteId)) post('/notifications/read', noteId ? { noteId } : {}).then((r) => setUnread(r.unread)).catch(() => {}); };
+async function openBell(anchor) {
+  document.querySelectorAll('.toast').forEach((t) => t.remove()); // the list shows the same
+  const box = h('div', { class: 'bell-list' }, h('p', { class: 'muted small bell-empty' }, 'Loading…'));
+  const p = popover(anchor, box, { placement: 'bottom-end', cls: 'menu-pop' });
+  let r; try { r = await get('/notifications'); } catch { box.replaceChildren(h('p', { class: 'muted small bell-empty' }, 'Notifications need a connection.')); return; }
+  setUnread(r.unread);
+  box.replaceChildren(h('div', { class: 'bell-head' }, h('b', null, 'Notifications'), r.unread ? h('button', { class: 'btn btn-ghost btn-sm', onclick: () => { markSeen(); p.close(); } }, 'Mark all as read') : null),
+    ...(r.items.length ? r.items.map((n) => h('a', { class: `bell-item ${n.read_at ? '' : 'new'}`, href: `/n/${n.note_id}`, onclick: () => p.close() }, h('span', null, h('b', null, n.title), h('small', { class: 'muted' }, `${n.text} · ${relTime(n.created_at)}`)))) : [h('p', { class: 'muted small bell-empty' }, 'Nothing yet. You are told here when someone gives you a task or finishes one of yours.')]),
+    S.push && S.push !== 'on' ? h('button', { class: 'btn btn-sm bell-setup', onclick: () => { p.close(); openSettings('notifications'); } }, icon('bell', 15), 'Get these on this device') : null);
+  p.place();
+}
+function pushHelp(st) {
+  if (st === 'install') return h('div', null, h('p', null, h('b', null, 'One step first on iPhone and iPad: add the app to your Home Screen.')), h('ol', { class: 'steps' }, h('li', null, 'Open this page in Safari and tap Share.'), h('li', null, 'Tap Add to Home Screen, then Add.'), h('li', null, 'Open Studio Notes from its new icon and come back to Settings → Notifications.')), h('p', { class: 'muted small' }, 'Needs iOS 16.4 or newer.'));
+  if (st === 'blocked') return h('p', null, h('b', null, 'Notifications are blocked on this device.'), ' On iPhone: Settings → Notifications → your Studio Notes app → Allow Notifications. On a computer: click the icon next to the web address and allow notifications, then reload.');
+  if (st === 'insecure') return h('p', null, h('b', null, 'Notifications need the secure address.'), ' You opened the app at an address that starts with http. Open it at its https address and switch them on there.');
+  return h('p', null, h('b', null, 'This browser does not support notifications.'), ' Try Chrome, Edge, Firefox or Safari, up to date. You still see everything under the bell in the app.');
+}
+function pushBanner() {
+  if (!['off', 'install'].includes(S.push) || S.prefs.pushAsked || S.ws.members.length < 2) return null;
+  const hide = () => { S.prefs.pushAsked = true; savePrefs(); renderView(); };
+  return h('div', { class: 'banner push-banner' }, icon('bell', 18), h('span', null, 'Get a notification on this device when someone gives you a task.'),
+    h('button', { class: 'btn btn-sm btn-primary', onclick: async () => {
+      if (S.push === 'install') { openSettings('notifications'); return; }
+      try { await PUSH.enable(); toast('Notifications are on 🔔'); } catch (e) { toast(e.message, { type: 'error', timeout: 7000 }); }
+      S.push = await PUSH.state(); renderView();
+    } }, S.push === 'install' ? 'Show me how' : 'Turn on'), h('button', { class: 'btn btn-sm btn-ghost', onclick: hide }, 'Not now'));
+}
 
 // ---------------- note cards ----------------
 function chip(label, color, ic, cls = '') { return h('span', { class: `chip c-${color || 'gray'} ${cls}` }, ic ? (ic.length <= 3 && !/^[a-z]/.test(ic) ? h('span', { class: 'chip-emoji' }, ic) : icon(ic, 12)) : null, label); }
@@ -486,7 +627,7 @@ function noteCard(n, { compact = false } = {}) {
       canEdit() && !n.trashed_at ? h('button', { class: 'icon-btn sm card-more', 'aria-label': 'Note options', onclick: (e) => { e.preventDefault(); e.stopPropagation(); noteMenu(n, e.currentTarget); } }, icon('more', 15)) : null),
     !compact && n.excerpt ? h('p', { class: 'card-excerpt' }, n.excerpt.replace(/\n/g, ' · ')) : null,
     h('div', { class: 'card-meta' },
-      prioChip(n.priority), statusChip(n.status),
+      taskChip(n), prioChip(n.priority), statusChip(n.status),
       c ? chip(c.name, c.color, c.icon || null) : null,
       !compact && f ? chip(f.name, f.color, f.icon) : null,
       dateChip(n),
@@ -504,7 +645,7 @@ function noteRow(n) {
     oncontextmenu: (e) => { if (!canEdit() || n.trashed_at) return; e.preventDefault(); noteMenu(n, null, { x: e.clientX, y: e.clientY }); } },
   h('span', { class: 'row-icon' }, n.icon || '📄'),
   h('span', { class: 'row-title' }, n.title || 'Untitled', n.pinned ? icon('star', 13, 'pin-ic') : null),
-  h('span', { class: 'row-meta' }, prioChip(n.priority, true), statusChip(n.status), c ? chip(c.name, c.color) : null, dateChip(n), a ? avatar(a, 20) : null),
+  h('span', { class: 'row-meta' }, taskChip(n), prioChip(n.priority, true), statusChip(n.status), c ? chip(c.name, c.color) : null, dateChip(n), a ? avatar(a, 20) : null),
   h('span', { class: 'row-time' }, relTime(n.updated_at)),
   canEdit() && !n.trashed_at ? h('button', { class: 'icon-btn sm', 'aria-label': 'Note options', onclick: (e) => { e.preventDefault(); e.stopPropagation(); noteMenu(n, e.currentTarget); } }, icon('more', 15)) : null);
 }
@@ -513,6 +654,8 @@ function noteMenu(n, anchor, point) {
   const items = [
     { label: n.pinned ? 'Unpin' : 'Pin to top', icon: 'star', onClick: () => updateNote(n.id, { pinned: !n.pinned }) },
     { label: 'Priority', icon: 'flag', keepOpen: true, onClick: (e) => pickPriority(e.currentTarget, n.priority, (v) => updateNote(n.id, { priority: v })) },
+    n.task_at ? { label: n.task_done_at ? 'Reopen task' : 'Mark task completed', icon: 'todo', onClick: () => tickTask(n, !n.task_done_at) }
+      : { label: 'Give as a task to…', icon: 'todo', keepOpen: true, onClick: (e) => pickPerson(e.currentTarget, (p) => giveTask(n, p)) },
     { label: 'Pipeline stage', icon: 'board', keepOpen: true, onClick: (e) => pickStatus(e.currentTarget, n.status, (v) => updateNote(n.id, { status: v })) },
     { label: 'Move to folder', icon: 'folder', keepOpen: true, onClick: (e) => pickFolder(e.currentTarget, n.folder_id, (v) => updateNote(n.id, { folder_id: v })) },
     { label: 'Duplicate', icon: 'copy', onClick: async () => { await OFF.sync(); upsertNote(await post(`/notes/${n.id}/duplicate`)); } },
@@ -573,12 +716,14 @@ function pickDate(anchor, current, onPick, title) {
 function setTop(crumbs, actions = []) {
   $crumbs.replaceChildren(...[].concat(crumbs).filter(Boolean));
   $actions.replaceChildren(...actions.filter(Boolean),
+    $bell = h('button', { class: 'icon-btn bell', title: 'Notifications', onclick: (e) => openBell(e.currentTarget) }, icon('bell'), h('span', { class: 'bell-count' })),
     h('button', { class: 'icon-btn top-search', 'aria-label': 'Search', title: 'Search', onclick: openPalette }, icon('search')));
+  setUnread(S.unread);
 }
 function renderView() {
   if (!$view) return;
   const r = parseRoute();
-  const views = { home: viewHome, notes: viewList, folder: viewList, category: viewList, tag: viewList, attention: viewList, pinned: viewList, archive: viewList, trash: viewList, board: viewBoard, calendar: viewCalendar, note: viewNote };
+  const views = { home: viewHome, notes: viewList, folder: viewList, category: viewList, tag: viewList, attention: viewList, tasks: viewTasks, pinned: viewList, archive: viewList, trash: viewList, board: viewBoard, calendar: viewCalendar, note: viewNote };
   const scroll = $view.scrollTop;
   const out = (views[r.name] || viewHome)(r);
   if (out instanceof Node) { $view.replaceChildren(out); $view.scrollTop = scroll; }
@@ -593,14 +738,18 @@ function viewHome() {
   const notes = S.ws.notes.filter(live);
   const hr = new Date().getHours();
   const greet = hr < 12 ? 'Good morning' : hr < 18 ? 'Good afternoon' : 'Good evening';
-  const capture = h('input', { class: 'capture-input', placeholder: 'Capture a video idea… press Enter to save', maxLength: 300 });
+  const capture = h('input', { class: 'capture-input', placeholder: S.ws.members.length > 1 ? (isMobile() ? 'Idea, or @ for a task…' : 'Capture an idea, or type @ to give someone a task…') : 'Capture a video idea… press Enter to save', maxLength: 300 });
   const captureForm = h('form', { class: 'capture', onsubmit: async (e) => {
     e.preventDefault(); const title = capture.value.trim(); if (!title) return;
+    const tagged = findMention(title);
+    if (tagged && !tagged.text) return; // only a name so far
     capture.value = '';
+    if (tagged) { await createTask({ title: tagged.text, person: tagged.person, priority: Number(captureForm.dataset.prio || 0) }); captureForm.dataset.prio = 0; prioBtn.replaceChildren(icon('flag', 16)); return; }
     const n = await createFromTemplate(TEMPLATES.find((t) => t.id === 'idea'), { title, priority: Number(captureForm.dataset.prio || 0) }, { open: false });
     if (n) toast('Idea saved 💡', { action: { label: 'Open', run: () => navigate(`/n/${n.id}`) } });
     captureForm.dataset.prio = 0; prioBtn.replaceChildren(icon('flag', 16));
   } }, icon('bulb', 20), capture);
+  mentionInput(capture, (p, m) => { capture.setRangeText(`@${p.name} `, m.start, m.end, 'end'); });
   const prioBtn = h('button', { type: 'button', class: 'icon-btn', title: 'Set priority', onclick: (e) => pickPriority(e.currentTarget, Number(captureForm.dataset.prio || 0), (v) => { captureForm.dataset.prio = v; prioBtn.replaceChildren(v ? prioChip(v) : icon('flag', 16)); }) }, icon('flag', 16));
   captureForm.append(prioBtn, h('button', { class: 'btn btn-primary btn-sm', type: 'submit' }, 'Save'));
 
@@ -617,24 +766,27 @@ function viewHome() {
     .sort((a, b) => (a.publish_date || a.due_date).localeCompare(b.publish_date || b.due_date));
   const recent = [...notes].sort((a, b) => b.updated_at - a.updated_at).slice(0, 6);
   const pinned = notes.filter((n) => n.pinned);
-  const mine = notes.filter((n) => n.assignee_id === S.user.id && n.status !== 'published');
+  const mine = notes.filter((n) => (n.task_at ? isMyTask(n) : n.assignee_id === S.user.id && n.status !== 'published')).sort((a, b) => !!b.task_at - !!a.task_at || b.updated_at - a.updated_at);
 
   const listBlock = (title, ic, items, empty, href) => h('section', { class: 'panel' },
     h('div', { class: 'panel-head' }, icon(ic, 17), h('h3', null, title), items.length ? h('span', { class: 'count' }, items.length) : null, href ? h('a', { class: 'panel-link', href }, 'View all') : null),
     items.length ? h('div', { class: 'mini-list' }, items.slice(0, 6).map((n) => h('a', { class: 'mini', href: `/n/${n.id}` },
       h('span', { class: 'mini-icon' }, n.icon || '📄'), h('span', { class: 'mini-title' }, n.title || 'Untitled'),
-      h('span', { class: 'mini-meta' }, prioChip(n.priority, true), statusChip(n.status), dateChip(n))))) : h('p', { class: 'muted panel-empty' }, empty));
+      h('span', { class: 'mini-meta' }, taskChip(n), prioChip(n.priority, true), statusChip(n.status), dateChip(n))))) : h('p', { class: 'muted panel-empty' }, empty));
 
+  const forYou = listBlock('For you to do', 'todo', mine, 'Nothing for you to do right now.', '/tasks');
   return h('div', { class: 'page home' },
     h('div', { class: 'home-hero' },
       h('div', null, h('h1', null, `${greet}, ${S.user.name.split(' ')[0]}`), h('p', { class: 'muted' }, new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' }))),
     ),
+    pushBanner(),
     canEdit() ? captureForm : null,
     h('div', { class: 'stats' }, stats.map((s) => h('a', { class: `stat c-${s.color}`, href: s.href }, h('span', { class: 'stat-ic' }, icon(s.ic, 18)), h('b', null, s.v), h('span', null, s.label)))),
     h('div', { class: 'home-grid' },
+      mine.length ? forYou : null,
       listBlock('Needs attention', 'flame', attention, 'Nothing urgent. Mark ideas as Urgent or High priority and they appear here.', '/attention'),
       listBlock('Coming up', 'calendar', upcoming, 'No publish or due dates in the next 3 weeks.', '/calendar'),
-      mine.length || S.ws.members.length > 1 ? listBlock('Assigned to you', 'user', mine, 'Nothing assigned to you right now.') : null,
+      !mine.length && S.ws.members.length > 1 ? forYou : null,
       pinned.length ? listBlock('Pinned', 'star', pinned, '', '/pinned') : null),
     h('div', { class: 'section-head' }, h('h2', null, 'Recently edited'), h('a', { class: 'panel-link', href: '/notes' }, 'All notes')),
     recent.length ? h('div', { class: 'cards' }, recent.map((n) => noteCard(n))) : emptyState('🎬', 'No notes yet', 'Create your first note or capture an idea above.'));
@@ -698,6 +850,29 @@ function viewList(r) {
       canEdit() ? h('button', { class: 'btn btn-sm btn-ghost danger', onclick: async () => { if (await confirmDialog('Delete this note forever?')) { await api(`/notes/${n.id}?permanent=1`, { method: 'DELETE', body: {} }); removeNote(n.id); } } }, 'Delete forever') : null)))
       : S.prefs.view === 'list' ? h('div', { class: 'rows' }, notes.map(noteRow)) : h('div', { class: 'cards' }, notes.map((n) => noteCard(n)));
   return h('div', { class: 'page' }, head, ctx.trash ? null : filters, content);
+}
+
+// ----- Tasks -----
+function viewTasks() {
+  const all = S.ws.notes.filter((n) => live(n) && n.task_at); const F = S.taskTab || 'me'; const me = S.user.id;
+  const tabs = [['me', 'For me', (n) => n.assignee_id === me], ['given', 'Given by me', (n) => n.task_by === me && n.assignee_id !== me], ['all', 'Everyone', () => true]];
+  const list = all.filter(tabs.find((t) => t[0] === F)[2]);
+  const open = list.filter((n) => !n.task_done_at).sort((a, b) => (a.due_date || '9').localeCompare(b.due_date || '9') || b.priority - a.priority || b.task_at - a.task_at);
+  const done = list.filter((n) => n.task_done_at).sort((a, b) => b.task_done_at - a.task_done_at);
+  setTop(h('span', { class: 'crumb' }, 'Tasks'), [canEdit() ? h('button', { class: 'btn btn-primary btn-sm', onclick: () => newTask() }, icon('plus', 15), 'New task') : null]);
+  const line = (n) => {
+    const who = member(n.assignee_id); const by = member(n.task_by); const isDone = !!n.task_done_at;
+    return h('a', { class: `row task-row ${isDone ? 'is-done' : ''}`, href: `/n/${n.id}` },
+      h('button', { class: 'tick-box sm', role: 'checkbox', 'aria-checked': String(isDone), 'aria-label': `Completed: ${n.title || 'Untitled'}`, disabled: !canEdit() && n.assignee_id !== me, onclick: (e) => { e.preventDefault(); e.stopPropagation(); tickTask(n, !isDone); } }, isDone ? icon('check', 15) : null),
+      h('span', { class: 'task-main' }, h('span', { class: 'row-title' }, n.title || 'Untitled'),
+        h('small', { class: 'muted' }, isDone ? `Completed${member(n.task_done_by) ? ' by ' + member(n.task_done_by).name : ''} ${relTime(n.task_done_at)}` : [F !== 'me' && who ? `For ${who.name}` : '', by && by.id !== n.assignee_id ? `from ${by.id === me ? 'you' : by.name}` : '', relTime(n.task_at)].filter(Boolean).join(' · '))),
+      h('span', { class: 'row-meta' }, isDone ? null : prioChip(n.priority, true), isDone ? null : dateChip(n)), who ? avatar(who, 24) : null);
+  };
+  const empty = { me: ['🎉', 'Nothing to do', 'Tasks people give you appear here.'], given: ['📋', 'No open tasks', 'Tap New task, or type @ and a name on the Home screen.'], all: ['📋', 'No open tasks', 'Tap New task to give someone a job.'] }[F];
+  return h('div', { class: 'page' }, h('div', { class: 'page-head' }, h('span', { class: 'page-ic c-blue' }, icon('todo', 22)), h('div', null, h('h1', null, 'Tasks'), h('p', { class: 'muted' }, `${open.length} open`))),
+    h('div', { class: 'toolbar' }, h('div', { class: 'seg seg-text' }, tabs.map(([k, l]) => h('button', { class: k === F ? 'on' : '', onclick: () => { S.taskTab = k; renderView(); } }, l)))),
+    open.length ? h('div', { class: 'rows' }, open.map(line)) : emptyState(...empty),
+    done.length ? h('div', null, h('div', { class: 'section-head' }, h('h2', null, 'Completed')), h('div', { class: 'rows' }, done.slice(0, 50).map(line))) : null);
 }
 
 // ----- Board -----
@@ -810,6 +985,7 @@ async function openNote(id, page) {
   if (isNew) history.replaceState(null, '', `/n/${id}`);
   const readOnly = !canEdit() || !!note.trashed_at;
   let baseVersion = note.version; let dirty = false; let current = note;
+  markSeen(id);
   const closeNote = readOnly ? () => {} : OFF.noteOpen(id);
 
   // --- header & title ---
@@ -818,14 +994,19 @@ async function openNote(id, page) {
   const fit = () => { title.style.height = 'auto'; title.style.height = title.scrollHeight + 'px'; };
   const saveTitle = debounce(() => { if (title.value !== current.title) setProp({ title: title.value }); }, 500);
   title.addEventListener('input', () => { fit(); saveTitle(); $crumbs.querySelector('.crumb-title').textContent = title.value || 'Untitled'; });
-  title.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); saveTitle.flush(); editor.focusBlock(editor.blocks[0].id, 'start'); } });
+  if (!readOnly) {
+    const tagTitle = (p, text) => { title.value = text; fit(); saveTitle.flush(); giveTask(current, p, setProp); };
+    mentionInput(title, (p, m) => tagTitle(p, (title.value.slice(0, m.start) + title.value.slice(m.end)).replace(/\s+/g, ' ').trim()));
+    title.addEventListener('change', () => { const t = findMention(title.value); if (t) tagTitle(t.person, t.text); });
+  }
+  title.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.defaultPrevented) { e.preventDefault(); saveTitle.flush(); editor.focusBlock(editor.blocks[0].id, 'start'); } });
 
   const saveState = h('span', { class: 'save-state' });
   const setStatus = (t, cls = '') => { saveState.textContent = t; saveState.className = `save-state ${cls}`; };
   const banner = h('div', { class: 'banner-slot' });
 
   async function setProp(changes) {
-    Object.assign(current, changes);
+    const { task, task_done: done, ...plain } = changes; Object.assign(current, plain);
     const s = await OFF.changeProps(current, changes);
     current = { ...current, ...s, content: current.content }; upsertNote(s); renderProps();
   }
@@ -846,12 +1027,42 @@ async function openNote(id, page) {
       prop('Format', 'video', n.video_type ? (VIDEO_TYPES.find((t) => t.v === n.video_type)?.emoji + ' ' + VIDEO_TYPES.find((t) => t.v === n.video_type)?.label) : null, (el) => pickType(el, n.video_type, (v) => setProp({ video_type: v }))),
       prop('Publish date', 'calendar', n.publish_date ? fmtDay(n.publish_date, { weekday: true }) : null, (el) => pickDate(el, n.publish_date, (v) => setProp({ publish_date: v }), 'Publish date')),
       prop('Due date', 'clock', n.due_date ? dateChip({ due_date: n.due_date, status: n.status }) : null, (el) => pickDate(el, n.due_date, (v) => setProp({ due_date: v }), 'Due date')),
-      S.ws.members.length > 1 || n.assignee_id ? prop('Assignee', 'user', a ? h('span', { class: 'assignee' }, avatar(a, 18), a.name) : null, (el) => pickMember(el, n.assignee_id, (v) => setProp({ assignee_id: v })), 'Unassigned') : null,
+      S.ws.members.length > 1 || n.assignee_id ? prop('Assignee', 'user', a ? h('span', { class: 'assignee' }, avatar(a, 18), a.name) : null, (el) => pickMember(el, n.assignee_id, (v) => assign(v)), 'Unassigned') : null,
     );
+    renderTask();
     const col = noteColor(n);
     if (parseRoute().id !== id) return; // already on another screen
     page.className = `page note-page ${col ? 'c-' + col + ' has-color' : ''} ${n.priority === 4 ? 'is-urgent' : ''}`;
     renderCrumbs();
+  }
+
+  // --- task ---
+  const taskBox = h('div', { class: 'task-slot' });
+  async function assign(v) {
+    await setProp({ assignee_id: v });
+    if (v && !current.task_at) toast(`Assigned to ${member(v)?.name}`, { timeout: 6000, action: { label: 'Make it a task', run: () => giveTask(current, member(v), setProp) } });
+    else if (v && !current.task_done_at) toast(toldText(member(v)));
+  }
+  async function tick(done) {
+    if (!readOnly) await saveNow(); // the links and notes go first
+    await tickTask(current, done, setProp);
+  }
+  function renderTask() {
+    const n = current; const who = member(n.assignee_id); const by = member(n.task_by);
+    if (!n.task_at) {
+      taskBox.replaceChildren(...(readOnly ? [] : [h('button', { class: 'task-make', onclick: (e) => pickPerson(e.currentTarget, (p) => giveTask(current, p, setProp)) }, icon('todo', 16), 'Give this note to someone as a task')]));
+      return;
+    }
+    const done = !!n.task_done_at; const mayTick = !n.trashed_at && (canEdit() || n.assignee_id === S.user.id);
+    const people = by && who && by.id !== who.id ? [avatar(by, 20), h('b', null, by.name), icon('right', 12), avatar(who, 20), h('b', null, who.name)] : who ? [avatar(who, 20), h('b', null, who.name)] : [h('span', null, 'Not given to anyone')];
+    taskBox.replaceChildren(h('section', { class: `task-panel ${done ? 'done' : ''}`, 'aria-label': 'Task' },
+      h('div', { class: 'task-who' }, ...people, !readOnly && !done ? h('button', { class: 'btn btn-ghost btn-sm task-change', onclick: (e) => menu(e.currentTarget, [
+        { label: 'Give to someone else', icon: 'users', keepOpen: true, onClick: (ev) => pickPerson(ev.currentTarget, (p) => giveTask(current, p, setProp)) },
+        { label: 'Not a task any more', icon: 'x', onClick: () => setProp({ task: false }) }]) }, 'Change') : null),
+      h('button', { class: 'task-tick', role: 'checkbox', 'aria-checked': String(done), disabled: !mayTick, onclick: () => tick(!done) }, h('span', { class: 'tick-box' }, done ? icon('check', 22) : null), h('span', null, 'TASK COMPLETED')),
+      h('p', { class: 'muted small' }, done ? `Completed${member(n.task_done_by) ? ' by ' + member(n.task_done_by).name : ''} ${relTime(n.task_done_at)}. Tap the tick again to reopen it.`
+        : !who ? 'Choose who should do it so they get reminders.'
+          : `${who.id === S.user.id ? 'You get' : who.name + ' gets'} a reminder every 24 hours until this is ticked.${by && by.id !== who.id ? ` Then ${by.id === S.user.id ? 'you are' : by.name + ' is'} told it is done.` : ''}`)));
   }
 
   // --- stats ---
@@ -889,7 +1100,7 @@ async function openNote(id, page) {
     OFF.on('clash', (m) => { if (m.id === id) showConflict(m.message); }),
     OFF.on('status', () => { if (!dirty && OFF.pendingFor(id)) showSaved(); }),
   ];
-  const editor = new Editor(edRoot, { blocks: note.content, readOnly, wsId: S.wsId, onChange: (blocks) => { dirty = true; setStatus('Editing…'); renderStats(blocks); saveContent(); } });
+  const editor = new Editor(edRoot, { blocks: note.content, readOnly, wsId: S.wsId, people: matchPeople, onMention: (p) => giveTask(current, p, setProp), onChange: (blocks) => { dirty = true; setStatus('Editing…'); renderStats(blocks); saveContent(); } });
 
   function showConflict(msg) {
     setStatus('Waiting for your choice', 'error');
@@ -1015,6 +1226,7 @@ async function openNote(id, page) {
     h('div', { class: 'note-head' }, iconBtn, title),
     props, stats, edRoot,
     !readOnly ? h('div', { class: 'editor-tail', onclick: () => editor.focusEnd() }) : null,
+    taskBox,
     commentsBox);
   renderProps(); renderStats(); fit();
   if (note.waiting) showSaved();
@@ -1153,10 +1365,10 @@ document.addEventListener('keydown', (e) => {
 function openSettings(tab = 'profile') {
   closeDrawer();
   const isOwner = S.ws.workspace.role === 'owner';
-  const tabs = [['profile', 'Profile', 'user'], ['appearance', 'Appearance', 'sun'], ['workspace', 'Workspace', 'settings'], ['members', 'Members', 'users'], ['organize', 'Categories & tags', 'tag'], ['connections', 'Connected apps', 'link'], ['app', 'Install app', 'install'], S.user.isAdmin ? ['admin', 'Server admin', 'alert'] : null].filter(Boolean);
+  const tabs = [['profile', 'Profile', 'user'], ['appearance', 'Appearance', 'sun'], ['workspace', 'Workspace', 'settings'], ['notifications', 'Notifications', 'bell'], ['members', 'Members', 'users'], ['organize', 'Categories & tags', 'tag'], ['connections', 'Connected apps', 'link'], ['app', 'Install app', 'install'], S.user.isAdmin ? ['admin', 'Server admin', 'alert'] : null].filter(Boolean);
   const body = h('div', { class: 'settings-body' });
   const nav = h('nav', { class: 'settings-nav' });
-  const show = (t) => { tab = t; nav.replaceChildren(...tabs.map(([k, l, ic]) => h('button', { class: k === t ? 'on' : '', onclick: () => show(k) }, icon(ic, 16), l))); body.replaceChildren(); panes[t](body); };
+  const show = (t) => { tab = t; nav.replaceChildren(...tabs.map(([k, l, ic]) => h('button', { class: k === t ? 'on' : '', onclick: () => show(k) }, icon(ic, 16), l))); body.replaceChildren(); panes[t](body); requestAnimationFrame(() => nav.querySelector('.on')?.scrollIntoView({ block: 'nearest', inline: 'center' })); };
   const row = (label, control, hint) => h('div', { class: 'set-row' }, h('div', null, h('b', null, label), hint ? h('p', { class: 'muted small' }, hint) : null), control);
 
   const panes = {
@@ -1175,6 +1387,7 @@ function openSettings(tab = 'profile') {
         h('div', { class: 'set-foot' }, h('button', { class: 'btn btn-ghost', onclick: async () => {
           await OFF.sync(); const n = OFF.status().waiting;
           if (n && !await confirmDialog(`${n} change${n === 1 ? ' has' : 's have'} not been sent to the server yet and will be lost if you sign out now.`, { confirm: 'Sign out anyway' })) return;
+          await PUSH.disable().catch(() => {}); navigator.clearAppBadge?.().catch(() => {});
           await post('/auth/logout'); await OFF.forget(); location.href = '/';
         } }, icon('logout', 16), 'Sign out')));
     },
@@ -1198,6 +1411,17 @@ function openSettings(tab = 'profile') {
         h('div', { class: 'set-foot' },
           !ws.personal && !isOwner ? h('button', { class: 'btn btn-danger', onclick: async () => { if (await confirmDialog(`Leave “${ws.name}”?`, { confirm: 'Leave' })) { await del(`/workspaces/${S.wsId}/members/${S.user.id}`); S.workspaces = await get('/workspaces'); m.close(); switchWorkspace(S.workspaces[0].id); } } }, 'Leave workspace') : null,
           !ws.personal && isOwner ? h('button', { class: 'btn btn-danger', onclick: async () => { if (await confirmDialog(`Delete “${ws.name}” and ALL of its notes for everyone? This cannot be undone.`, { confirm: 'Delete workspace' })) { await del(`/workspaces/${S.wsId}`); S.workspaces = await get('/workspaces'); m.close(); switchWorkspace(S.workspaces[0].id); } } }, 'Delete workspace') : null));
+    },
+    async notifications(el) {
+      const st = await PUSH.state(); S.push = st;
+      const again = () => { if (tab === 'notifications') show('notifications'); };
+      const act = (fn, done) => async (e) => { const b = e.currentTarget; b.disabled = true; try { await fn(); if (done) toast(done); } catch (ex) { toast(ex.message, { type: 'error', timeout: 7000 }); } b.disabled = false; again(); };
+      const btn = (label, cls, fn, done) => h('button', { class: `btn btn-sm ${cls}`, onclick: act(fn, done) }, label);
+      el.append(h('h3', null, 'Notifications'),
+        h('p', { class: 'muted' }, 'You are told when someone gives you a task, every 24 hours until you tick it, and when a task you gave is completed. Switch this on once on each phone and computer you use.'),
+        st === 'on' ? row('This device', h('div', { class: 'inline' }, h('span', { class: 'chip c-green' }, 'On'), btn('Send a test', '', () => PUSH.test(), 'Test sent. It should appear in a few seconds.'), btn('Turn off', 'btn-ghost', () => PUSH.disable(), 'Notifications are off on this device')), 'Even when the app is closed')
+          : st === 'off' ? row('This device', btn('Turn on notifications', 'btn-primary', () => PUSH.enable(), 'Notifications are on 🔔'), 'Your device asks for permission. Choose Allow.')
+            : h('div', { class: 'callout-box' }, pushHelp(st)));
     },
     async members(el) {
       const ws = S.ws.workspace;
@@ -1298,6 +1522,7 @@ async function installApp() {
   S.installEvt = null; renderSidebar();
 }
 function registerSW() {
+  navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.type === 'open') { closeDrawer(); navigate(new URL(e.data.url).pathname); } });
   if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {});
 }
 
