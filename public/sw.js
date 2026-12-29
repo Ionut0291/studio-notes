@@ -1,6 +1,6 @@
 // Service worker: caches the app shell so the installed app opens instantly and offline.
 // API calls always go to the network. The app itself keeps a copy of your notes for offline use (js/offline.js).
-const VERSION = 'studio-notes-v3';
+const VERSION = 'studio-notes-v4';
 const MEDIA = 'sn-media'; // pictures in notes, removed when you sign out
 const SHELL = ['/', '/css/app.css', '/js/app.js', '/js/ui.js', '/js/api.js', '/js/editor.js', '/js/templates.js', '/js/offline.js',
   '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png', '/icons/icon-512.png'];

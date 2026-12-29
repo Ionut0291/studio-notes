@@ -263,7 +263,7 @@ export async function setTrashed(note, trashed) {
   sync(); return overlay(note, r);
 }
 export async function addComment(noteId, body, user) {
-  const c = { id: newId(), noteId, body, created_at: Date.now(), user_id: user.id, name: user.name, color: user.color, waiting: true };
+  const c = { id: newId(), noteId, body, created_at: Date.now(), user_id: user.id, name: user.name, color: user.color, icon: user.icon, waiting: true };
   await store.putAll('comments', [[c.id, c]]); pendingComments.push(c); tellTabs(); emit('status'); sync();
 }
 export const pendingFor = (id) => pending.get(id);

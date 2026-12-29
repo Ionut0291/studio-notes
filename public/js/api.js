@@ -43,3 +43,19 @@ export function linkPreview(url, refresh = false) {
   previewCache.set(url, p);
   return p;
 }
+
+// Sends an export file to the server. Resolves with what was imported.
+export function sendImport(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest(); x.open('POST', '/api/import');
+    x.setRequestHeader('x-requested-with', 'studio-notes'); x.setRequestHeader('content-type', 'application/octet-stream');
+    x.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(Math.floor((e.loaded / e.total) * 100)); };
+    x.onerror = () => reject(new ApiError(0, 'The connection was lost. Nothing was changed unless the server had already finished.'));
+    x.onload = () => {
+      let d = null; try { d = JSON.parse(x.responseText); } catch { /* answer from a proxy */ }
+      if (x.status === 200 && d) resolve(d);
+      else reject(new ApiError(x.status, d?.error || (x.status === 413 ? 'The file is too big for your public address (Cloudflare allows 100 MB). Open Studio Notes by its local address, like http://192.168.x.x:3005, and import it there.' : `The import failed (${x.status})`)));
+    };
+    x.send(file);
+  });
+}

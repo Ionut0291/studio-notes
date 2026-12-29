@@ -134,6 +134,55 @@ test('backups: admin only, complete and readable', async () => {
   await ana('GET', '/api/admin/backups/..%2Fstudio-notes.db', null, { status: 404 });
 });
 
+test('icons: emoji or small picture for people and workspaces, nothing else', async () => {
+  const pic = 'data:image/png;base64,' + Buffer.from('tiny').toString('base64');
+  assert.equal((await ben('PATCH', '/api/auth/me', { icon: '🦊' })).user.icon, '🦊');
+  assert.equal((await ana('PATCH', '/api/auth/me', { icon: pic })).user.icon, pic);
+  await ana('PATCH', `/api/workspaces/${team}`, { icon: pic });
+  const d = await ben('GET', `/api/workspaces/${team}/data`);
+  assert.equal(d.workspace.icon, pic); assert.deepEqual(d.members.map((m) => m.icon), [pic, '🦊']);
+  for (const icon of ['data:text/html;base64,AAAA', 'data:image/svg+xml;base64,AAAA', 'data:image/png;base64,AA"onerror=', 'data:image/png;base64,' + 'A'.repeat(70000)]) await ben('PATCH', '/api/auth/me', { icon }, { status: 400 });
+  await ben('PATCH', `/api/workspaces/${team}`, { icon: '🎮' }, { status: 403 });
+  assert.equal((await ben('PATCH', '/api/auth/me', { icon: '' })).user.icon, '');
+});
+
+test('export and import move everything to a new server', async () => {
+  await ben('GET', '/api/admin/export', null, { status: 403 }); await person()('GET', '/api/admin/export', null, { status: 401 });
+  const file = Buffer.from(await (await ana('GET', '/api/admin/export')).arrayBuffer());
+  const send = (who, raw, status = 200) => who('POST', '/api/import', null, { raw, type: 'application/octet-stream', status });
+  await send(ben, file, 403); await send(person(), file, 403);
+  // Bad files change nothing.
+  const flipped = Buffer.from(file); flipped[Math.floor(file.length / 2)] ^= 0xff;
+  for (const junk of [Buffer.from('hello'), file.subarray(0, file.length - 200), flipped, require('node:zlib').gzipSync('not a tar'), Buffer.concat([Buffer.from('SQLite format 3\0'), Buffer.alloc(5000)])]) await send(ana, junk, 400);
+  const want = (await ana('GET', `/api/workspaces/${team}/data`)).notes.length;
+  // A second, brand-new server.
+  const first = { DATA, PORT, BASE, proc }; const D2 = fs.mkdtempSync(path.join(os.tmpdir(), 'sn-test2-')); const P2 = PORT + 1;
+  const p2 = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(__dirname, '..', 'server', 'index.js')], { env: { ...process.env, DATA_DIR: D2, PORT: P2 }, stdio: ['ignore', 'ignore', 'inherit'] });
+  try {
+    const H = { 'x-requested-with': 'studio-notes' }; const url = `http://127.0.0.1:${P2}`;
+    for (let i = 0; i < 100; i++) { try { if ((await fetch(url + '/healthz')).ok) break; } catch { /* starting */ } await new Promise((r) => setTimeout(r, 50)); }
+    const res = await fetch(url + '/api/import', { method: 'POST', headers: H, body: file }); assert.equal(res.status, 200);
+    const r = await res.json(); assert.equal(r.users, 3); assert.equal(r.pictures, 2);
+    assert.equal((await fetch(url + '/api/import', { method: 'POST', headers: H, body: file })).status, 403, 'closed again once it is set up');
+    const db = new DatabaseSync(path.join(D2, 'studio-notes.db'), { readOnly: true }); assert.equal(db.prepare('SELECT COUNT(*) AS c FROM sessions').get().c, 0, 'no sign-ins travel along'); db.close();
+    const login = await fetch(url + '/api/auth/login', { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify({ email: 'ana@example.com', password: 'password1' }) }); assert.equal(login.status, 200);
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    assert.equal((await (await fetch(`${url}/api/workspaces/${team}/data`, { headers: { cookie } })).json()).notes.length, want);
+    for (const f of fs.readdirSync(path.join(first.DATA, 'uploads'))) assert.deepEqual(fs.readFileSync(path.join(D2, 'uploads', f)), fs.readFileSync(path.join(first.DATA, 'uploads', f)));
+    assert.deepEqual(fs.readdirSync(D2).filter((f) => f.startsWith('.transfer') || f.endsWith('.old')), []);
+  } finally { p2.kill('SIGINT'); await new Promise((r) => p2.on('exit', r)); fs.rmSync(D2, { recursive: true, force: true }); }
+  // Importing over existing notes keeps a copy, and signs everyone out.
+  await ana('POST', `/api/workspaces/${team}/notes`, { title: 'Made after the export', content: [] });
+  await send(ana, file); await ana('GET', '/api/workspaces', null, { status: 401 });
+  await ana('POST', '/api/auth/login', { email: 'ana@example.com', password: 'password1' }); await ben('POST', '/api/auth/login', { email: 'ben@example.com', password: 'password1' });
+  assert.equal((await ana('GET', `/api/workspaces/${team}/data`)).notes.length, want);
+  const kept = (await ana('GET', '/api/admin/backups')).backups.find((b) => b.kind === 'import'); assert.ok(kept);
+  // That copy (a plain .db file) can be imported too.
+  await send(ana, Buffer.from(await (await ana('GET', `/api/admin/backups/${kept.name}`)).arrayBuffer()));
+  await ana('POST', '/api/auth/login', { email: 'ana@example.com', password: 'password1' });
+  assert.equal((await ana('GET', `/api/workspaces/${team}/data`)).notes.length, want + 1);
+});
+
 test('everything is still there after a restart', async () => {
   const before = (await ana('GET', `/api/workspaces/${team}/data`)).notes.length;
   await stop(); await boot();

@@ -96,6 +96,7 @@ Run `docker compose up -d` and open `http://your-server:3005`. The first account
 
 **Teams**
 - Accounts, a personal workspace for everyone, and **team workspaces** you join with an invite link
+- **Icons**: everyone can pick an emoji or their own picture (Settings → Profile), and owners can do the same for a workspace (Settings → Workspace)
 - Roles: Owner, Editor and Viewer. Viewers can still comment
 - **Live updates**: teammates' changes appear without refreshing
 - **Nothing gets overwritten**: if two people change the same note at once, you can keep both, use theirs or use yours. The version you didn't pick is kept too
@@ -105,6 +106,7 @@ Run `docker compose up -d` and open `http://your-server:3005`. The first account
 **Safety**
 - **Version history**: open a note's ⋯ menu → **Version history** to read an older version or restore it. Up to 100 versions are kept per note
 - **Daily backups** of the database and pictures, plus an extra copy before each upgrade that changes the database
+- **Export and import** everything in one file, to move to another server
 
 **Apps**
 - **Offline mode** on every device (see below)
@@ -261,6 +263,23 @@ You can see and disconnect Claude any time in **Settings → Connected apps**. C
 4. Start the container.
 
 - **Updating:** see *Updating* above.
+
+## Moving to another server
+
+For example from Unraid to ZimaOS, or to a new NAS.
+
+1. **Old server:** open **Settings → Server admin** and click **Export everything**. You get one file, `studio-notes-export-….tar.gz`, with all notes, pictures, accounts and workspaces.
+2. **New server:** install Studio Notes (see *Install* above; on ZimaOS use a custom app with the same Docker Compose file) and open it by its local address, like `http://192.168.x.x:3005`.
+3. On the first screen, click **Import your export file** and choose the file. If you already made an account there, use **Settings → Server admin → Import…** instead. That replaces what is on the new server, and a copy of it is saved in Backups first.
+4. Sign in with the same email and password as before.
+5. If you use a domain, point your tunnel or reverse proxy at the new server. People keep the same address, and need to sign in again. If you use the Claude connector, reconnect it too.
+6. Check that everything is there, then stop the old server. Don't keep writing on both, because they don't sync with each other.
+
+**Good to know**
+- Let everyone's devices finish syncing before you export. Changes still waiting on a device are sent later only if the same web address leads to the new server.
+- Import through the **local address**. Cloudflare Tunnels refuse uploads over 100 MB.
+- The new server needs the same version of Studio Notes or a newer one.
+- Sign-ins are left out of the file, but it does contain every note and account, so keep it private.
 
 ## Keyboard shortcuts
 

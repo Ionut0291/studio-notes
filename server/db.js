@@ -9,8 +9,10 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(path.join(DATA_DIR, 'uploads'), { recursive: true });
 
-const db = new DatabaseSync(path.join(DATA_DIR, 'studio-notes.db'));
-db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+// If the server stopped in the middle of an import, the old database is still here.
+const DB_FILE = path.join(DATA_DIR, 'studio-notes.db');
+if (!fs.existsSync(DB_FILE) && fs.existsSync(`${DB_FILE}.old`)) fs.renameSync(`${DB_FILE}.old`, DB_FILE);
+let db;
 
 const MIGRATIONS = [
   `
@@ -174,27 +176,47 @@ const MIGRATIONS = [
     PRIMARY KEY (upload_id, workspace_id)
   );
   `,
+  // 4: an emoji or small picture for each person.
+  `ALTER TABLE users ADD COLUMN icon TEXT NOT NULL DEFAULT '';`,
 ];
 
-db.exec('CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL)');
-let current = db.prepare('SELECT v FROM schema_version').get();
-if (!current) { db.prepare('INSERT INTO schema_version (v) VALUES (0)').run(); current = { v: 0 }; }
-// Before upgrading an existing database, keep a copy of it exactly as it was.
-if (current.v > 0 && current.v < MIGRATIONS.length) {
-  try { console.log('Upgrading the database. Copy of the old one:', snapshot(db, backupDir(DATA_DIR), `before-upgrade-v${current.v}`)); }
-  catch (e) { console.error('Could not save a copy before upgrading:', e.message); }
+const cache = new Map(); // prepared statements
+function open() {
+  cache.clear();
+  db = new DatabaseSync(DB_FILE);
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+  db.exec('CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL)');
+  let current = db.prepare('SELECT v FROM schema_version').get();
+  if (!current) { db.prepare('INSERT INTO schema_version (v) VALUES (0)').run(); current = { v: 0 }; }
+  // Before upgrading an existing database, keep a copy of it exactly as it was.
+  if (current.v > 0 && current.v < MIGRATIONS.length) {
+    try { console.log('Upgrading the database. Copy of the old one:', snapshot(db, backupDir(DATA_DIR), `before-upgrade-v${current.v}`)); }
+    catch (e) { console.error('Could not save a copy before upgrading:', e.message); }
+  }
+  for (let i = current.v; i < MIGRATIONS.length; i++) {
+    db.exec('BEGIN');
+    try {
+      db.exec(MIGRATIONS[i]);
+      db.prepare('UPDATE schema_version SET v = ?').run(i + 1);
+      db.exec('COMMIT');
+    } catch (e) { db.exec('ROLLBACK'); throw e; }
+  }
 }
-for (let i = current.v; i < MIGRATIONS.length; i++) {
-  db.exec('BEGIN');
-  try {
-    db.exec(MIGRATIONS[i]);
-    db.prepare('UPDATE schema_version SET v = ?').run(i + 1);
-    db.exec('COMMIT');
-  } catch (e) { db.exec('ROLLBACK'); throw e; }
+open();
+
+// Swaps in another (already checked) database file while the app keeps running. Puts the old one back if it won't open.
+function replaceWith(file) {
+  const old = `${DB_FILE}.old`; const clear = () => { for (const x of ['-wal', '-shm']) fs.rmSync(DB_FILE + x, { force: true }); };
+  db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); db.close(); clear();
+  fs.renameSync(DB_FILE, old);
+  try { fs.renameSync(file, DB_FILE); open(); } catch (e) {
+    try { db.close(); } catch { /* not open */ }
+    clear(); fs.renameSync(old, DB_FILE); open(); throw e;
+  }
+  fs.rmSync(old, { force: true });
 }
 
 // Small helpers so route code stays readable.
-const cache = new Map();
 function stmt(sql) {
   let s = cache.get(sql);
   if (!s) { s = db.prepare(sql); cache.set(sql, s); }
@@ -210,4 +232,4 @@ const q = {
   },
 };
 
-module.exports = { db, q, DATA_DIR };
+module.exports = { get db() { return db; }, q, DATA_DIR, replaceWith, newest: MIGRATIONS.length };

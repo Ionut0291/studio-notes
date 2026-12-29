@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0 (29 December 2026)
+
+- **Export and import.** Settings → Server admin → *Export everything* saves notes, pictures, accounts and workspaces in one file. Import it on another server, on its first screen or in the same place in Settings. Before replacing existing notes, a copy is saved in Backups.
+- **Icons for people:** choose an emoji or your own picture in Settings → Profile. It shows in the sidebar, on comments, assigned notes and the members list.
+- **Your own picture for workspaces**, personal and team, in Settings → Workspace. An emoji still works too.
+
 ## 1.2.0 (29 December 2026)
 
 **New**

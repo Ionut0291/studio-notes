@@ -668,3 +668,15 @@ a.crumb:hover { color: var(--text); }
   .hist-view { padding: 14px 16px 24px; }
 }
 @media (max-width: 720px) { .banner.clash span { flex: 1 1 calc(100% - 40px); } .banner.clash .btn { flex: 1; justify-content: center; } }
+
+/* ---------- icons for people and workspaces ---------- */
+.icon-pic { width: 100%; height: 100%; object-fit: cover; border-radius: inherit; display: block; }
+.icon-file { position: fixed; left: -9999px; opacity: 0; }
+.avatar { overflow: hidden; }
+.avatar.has-icon { background: color-mix(in srgb, var(--fg) 20%, var(--bg)); line-height: 1; }
+.ws-icon { overflow: hidden; }
+.btn .icon-pic { width: 20px; height: 20px; border-radius: 5px; display: inline-block; }
+.menu-emoji .icon-pic { width: 18px; height: 18px; border-radius: 4px; }
+.auth h1 .icon-pic { width: 1.1em; height: 1.1em; border-radius: 6px; display: inline-block; vertical-align: -.15em; }
+.backup-box .inline.start { justify-content: flex-start; }
+.backup-box a.btn { text-decoration: none; }
