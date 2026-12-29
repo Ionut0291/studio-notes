@@ -183,6 +183,15 @@ test('export and import move everything to a new server', async () => {
   assert.equal((await ana('GET', `/api/workspaces/${team}/data`)).notes.length, want + 1);
 });
 
+test('code files get a new address with every build', async () => {
+  const page = await fetch(BASE + '/'); const html = await page.text(); assert.equal(page.headers.get('cache-control'), 'no-store');
+  const [app] = html.match(/\/v\/[\w.-]+\/js\/app\.js/); assert.ok(!/"\/(js|css)\//.test(html));
+  const js = await fetch(BASE + app); assert.match(js.headers.get('cache-control'), /immutable/); assert.match(js.headers.get('content-type'), /javascript/);
+  const old = await fetch(BASE + '/v/1.0.0-old/js/app.js'); assert.equal(old.status, 200); assert.equal(old.headers.get('cache-control'), 'no-store');
+  const sw = await (await fetch(BASE + '/sw.js')).text(); assert.ok(sw.includes(app.split('/')[2]) && sw.includes('/js/offline.js') && !sw.includes('__'));
+  for (const bad of ['/v/x/js/..%2f..%2fserver%2findex.js', '/v/x/js/../../server/index.js']) assert.ok(!(await (await fetch(BASE + bad)).text()).includes('hashPassword'));
+});
+
 test('everything is still there after a restart', async () => {
   const before = (await ana('GET', `/api/workspaces/${team}/data`)).notes.length;
   await stop(); await boot();
